@@ -1284,7 +1284,7 @@ report_result() {
   if [[ -n "$current_ip" && "$current_ip" != "${BASE_IP:-}" ]]; then
     echo "[INFO] Your public IP through the VPN: $current_ip (before: ${BASE_IP:-unknown})"
   elif [[ -n "$current_ip" ]]; then
-    echo "[INFO] Public IP is still $current_ip, same as before: the tunnel may not be up yet — check with: $(basename "$0") ip"
+    echo "[INFO] Public IP: $current_ip (same as before the restart — you were already on the VPN, or the tunnel is not up yet; check: $(basename "$0") ip)"
   else
     echo "[INFO] Could not detect public IP automatically."
   fi
@@ -1610,9 +1610,22 @@ cmd_conns() {
     | column -t -s "$(printf '\t')"
 }
 
+# ip_lookup [curl options] — {ip, country, city, org} of the path the request takes. ipinfo.io
+# first; it rate-limits shared VPN exit addresses (HTTP 429), so ipwho.is is the fallback.
+ip_lookup() {
+  local out
+  out="$(curl -s -m 8 "$@" https://ipinfo.io/json 2>/dev/null | jq -c 'select(.ip) | {ip, country, city, org}' 2>/dev/null || true)"
+  if [[ -z "$out" ]]; then
+    out="$(curl -s -m 8 "$@" https://ipwho.is/ 2>/dev/null \
+      | jq -c 'select(.success == true) | {ip, country: .country_code, city, org: .connection.isp}' 2>/dev/null || true)"
+  fi
+  printf '%s' "$out"
+}
+
 cmd_ip() {
   local info
-  info="$(curl -s -m 8 https://ipinfo.io/json)" || die "Could not reach ipinfo.io"
+  info="$(ip_lookup)"
+  [[ -n "$info" ]] || die "Could not look up the public IP (ipinfo.io and ipwho.is unreachable or rate-limited)"
   jq -r '"IP:      \(.ip)", "Country: \(.country)  \(.city // "")", "Network: \(.org // "")"' <<<"$info"
   if api_call GET /configs >/dev/null 2>&1; then
     echo "Via:     $(active_chain)"
@@ -1625,7 +1638,7 @@ speed_probe() {
   local label="$1" url="$2" iface="${3:-}" info res code bps connect ttfb
   local -a opt=()
   [[ -z "$iface" ]] || opt=(--interface "$iface")
-  info="$(curl -s -m 8 "${opt[@]}" https://ipinfo.io/json 2>/dev/null | jq -r '"\(.ip) (\(.country))"' 2>/dev/null || true)"
+  info="$(ip_lookup "${opt[@]}" | jq -r '"\(.ip) (\(.country))"' 2>/dev/null || true)"
   res="$(curl -s -o /dev/null -m 10 "${opt[@]}" -w '%{http_code} %{speed_download} %{time_connect} %{time_starttransfer}' "$url" 2>/dev/null || true)"
   read -r code bps connect ttfb <<<"${res:-0 0 0 0}"
   if [[ "${code:-0}" != "200" ]]; then
