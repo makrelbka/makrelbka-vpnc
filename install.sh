@@ -24,7 +24,7 @@ LIB_INSTALL_DIR="/usr/local/lib/vpnc"
 
 VPNC_REF="${VPNC_REF:-main}"
 VPNC_RAW_BASE="${VPNC_RAW_BASE:-https://raw.githubusercontent.com/makrelbka/makrelbka-vpnc/${VPNC_REF}}"
-VPNC_FILES=(lib/common.sh lib/guard.sh lib/console.sh lib/singbox.sh lib/linux.sh lib/macos.sh lib/vpnc-rules.ru.json bin/vpnc)
+VPNC_FILES=(lib/common.sh lib/guard.sh lib/singbox.sh lib/linux.sh lib/macos.sh lib/vpnc-rules.ru.json bin/vpnc)
 # Optional: the macOS menu-bar icon source; a failed download only skips the icon.
 VPNC_OPTIONAL_FILES=(menubar/VpncBar.swift)
 
@@ -146,7 +146,7 @@ install_manager() {
 
   run_root install -d -m 0755 /usr/local/bin "$LIB_INSTALL_DIR"
 
-  for f in common.sh guard.sh console.sh singbox.sh linux.sh macos.sh; do
+  for f in common.sh guard.sh singbox.sh linux.sh macos.sh; do
     run_root install -m 0644 "$SRC_DIR/lib/$f" "$LIB_INSTALL_DIR/$f"
   done
 

@@ -1992,8 +1992,6 @@ Commands:
   conns              Active connections, per server
   ip                 Current public IP, country, and the path it goes through
   speed [foreign|ru] Download speed through the VPN and directly (Russian address)
-  console [--once]   Full-screen text console: status, speed, servers (pin / priority), mode,
-                     VPN on/off, rules import. Works over SSH; --once prints one frame.
   dashboard          Show / open the web panel address
   refresh            Refresh the subscription now (same as: subscribe)
   menubar [on|off|status]   macOS menu-bar icon: flag of the server in use, red when down
