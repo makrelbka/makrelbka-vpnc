@@ -148,6 +148,10 @@ port:22
 `vpnc rules import <file|url|vpncr:…|ru>` loads them; `vpnc rules share [file]` prints a short
 `vpncr:` string (gzip + base64url) to pass the same rules on.
 
+## Windows (PowerShell, early)
+
+`bin/vpnc.ps1` (+ `bin/vpnc.cmd`) is the Windows version: `configure` (subscription URL / `vless://` / `ss://`), `on`/`off`, `status`, `ip`, `servers`, `use`, `primary`, `mode`, `rules {import|list|share|apply}` (file, URL, `vpncr:` string or the `ru` preset), `uninstall`. Engine: mihomo only (downloaded on first use). By default it runs a local proxy on `127.0.0.1:7890`; `--tun` adds a TUN adapter (admin + `wintun.dll`). Data: `%USERPROFILE%\.vpnc`. Not yet: tray menu, service, installer.
+
 ## Subscription mode
 
 `vpnc configure` / `vpnc reconfigure` now offer a third input format — "Subscription URL" —
