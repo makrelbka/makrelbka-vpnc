@@ -1,7 +1,9 @@
 // Menu-bar status icon for vpnc (macOS). Shows the flag of the country of the server in use,
 // a red dot when mihomo is down or the server does not answer. The menu shows server, ping,
-// mode, priority server and the live up/down speed (the same stream the web panel uses). Talks to mihomo's API only; needs no sudo:
-// address/secret come from /etc/mihomo/control.json (readable by the admin group).
+// mode, priority server and the live up/down speed (the same stream the web panel uses), and acts:
+// pick a server, switch the mode (both through mihomo's API, no sudo: address/secret come from
+// /etc/mihomo/control.json, readable by the admin group); the priority server, VPN on/off and the
+// rules go through `vpnc` with the macOS administrator prompt.
 //
 // Build:  swiftc -O -o VpncBar VpncBar.swift -framework Cocoa
 // Run:    VpncBar            (menu-bar app)
@@ -39,6 +41,37 @@ func api(_ path: String, timeout: TimeInterval = 4) -> [String: Any]? {
     return result
 }
 
+/// PUT/PATCH with a JSON body; true on 2xx.
+func apiSend(_ method: String, _ path: String, _ body: [String: Any], timeout: TimeInterval = 5) -> Bool {
+    let c = loadControl()
+    guard let url = URL(string: "http://\(c.bind)\(path)") else { return false }
+    var req = URLRequest(url: url, timeoutInterval: timeout)
+    req.httpMethod = method
+    req.setValue("Bearer \(c.secret)", forHTTPHeaderField: "Authorization")
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+    var ok = false
+    let sem = DispatchSemaphore(value: 0)
+    URLSession.shared.dataTask(with: req) { _, resp, _ in
+        ok = ((resp as? HTTPURLResponse)?.statusCode ?? 0) / 100 == 2
+        sem.signal()
+    }.resume()
+    _ = sem.wait(timeout: .now() + timeout + 1)
+    return ok
+}
+
+func shq(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+
+/// Runs `vpnc <args>` as root through the macOS administrator prompt; (success, output).
+func runVpncAdmin(_ args: [String]) -> (Bool, String) {
+    let cmd = "/usr/local/bin/vpnc " + args.map(shq).joined(separator: " ")
+    let esc = cmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+    var err: NSDictionary?
+    let out = NSAppleScript(source: "do shell script \"\(esc)\" with administrator privileges")?.executeAndReturnError(&err)
+    if let err = err { return (false, (err[NSAppleScript.errorMessage] as? String) ?? "ошибка") }
+    return (true, out?.stringValue ?? "")
+}
+
 func enc(_ s: String) -> String { s.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)?.replacingOccurrences(of: "&", with: "%26") ?? s }
 
 /// First emoji flag (two regional-indicator scalars) of a server name, e.g. "🇺🇸 США N1" -> "🇺🇸".
@@ -55,6 +88,8 @@ struct Status {
     var pingMs: Int? = nil
     var mode = ""
     var primary = ""
+    var proxyNow = ""                    // what the PROXY group points at (a server, AUTO, FAILOVER, DIRECT)
+    var servers: [(name: String, delay: Int)] = []
     var title: String { !up ? "🔴" : (pingMs == nil ? "🔴" : (flag(of: node) ?? "🟢")) }
 }
 
@@ -79,6 +114,17 @@ func readStatus() -> Status {
         s.primary = all.first { $0 != "REJECT" } ?? ""
     }
     return s
+}
+
+/// Fills the parts of the status only the menu needs: the PROXY selection and the server list.
+func readServers(into s: inout Status) {
+    s.proxyNow = (api("/proxies/PROXY")?["now"] as? String) ?? ""
+    let list = (api("/providers/proxies/sub")?["proxies"] as? [[String: Any]]) ?? []
+    s.servers = list.compactMap { p in
+        guard let n = p["name"] as? String else { return nil }
+        let d = ((p["history"] as? [[String: Any]])?.last?["delay"] as? Int) ?? 0
+        return (n, d)
+    }
 }
 
 /// Delays (ms, 0 = failed) of mihomo's recent health checks of a node, oldest first.
@@ -149,7 +195,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func refresh() {
         DispatchQueue.global().async {
-            let s = readStatus()
+            var s = readStatus()
+            if s.up { readServers(into: &s) }
             DispatchQueue.main.async {
                 self.status = s
                 self.item.button?.title = s.title
@@ -160,15 +207,39 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuWillOpen(_ menu: NSMenu) {
         menu.removeAllItems()
-        func add(_ t: String, _ action: Selector? = nil) { menu.addItem(withTitle: t, action: action, keyEquivalent: "").target = self }
+        @discardableResult
+        func add(_ t: String, _ action: Selector? = nil, to m: NSMenu? = nil, obj: String? = nil, on: Bool = false) -> NSMenuItem {
+            let i = (m ?? menu).addItem(withTitle: t, action: action, keyEquivalent: "")
+            i.target = self; i.representedObject = obj; i.state = on ? .on : .off
+            return i
+        }
+        func sub(_ t: String) -> NSMenu {
+            let i = menu.addItem(withTitle: t, action: nil, keyEquivalent: "")
+            let m = NSMenu(); i.submenu = m
+            return m
+        }
         let s = status
         if !s.up {
             add("VPN выключен или mihomo не отвечает")
+            add("Включить VPN", #selector(vpnOn))
         } else {
-            add("Сервер: \(s.node)")
-            add(s.pingMs == nil ? "Ping: таймаут" : (s.pingMs == 0 ? "Ping: —" : "Ping: \(s.pingMs!) ms"))
-            add("Режим: \(s.mode)")
-            add("Приоритетный: \(s.primary.isEmpty ? "нет" : s.primary)")
+            add("Сервер: \(s.node)" + (s.pingMs ?? 0 > 0 ? " · \(s.pingMs!) ms" : (s.pingMs == nil ? " · таймаут" : "")))
+            let servers = sub("Серверы")
+            add("Авто (быстрейший)", #selector(pickServer), to: servers, obj: "AUTO", on: s.proxyNow == "AUTO")
+            if !s.primary.isEmpty { add("Приоритетный с возвратом", #selector(pickServer), to: servers, obj: "FAILOVER", on: s.proxyNow == "FAILOVER") }
+            servers.addItem(.separator())
+            for (n, srv) in s.servers.enumerated() {
+                let d = srv.delay > 0 ? "   \(srv.delay) ms" : ""
+                add("\(n + 1). \(srv.name)\(d)", #selector(pickServer), to: servers, obj: srv.name, on: s.proxyNow == srv.name)
+            }
+            let prio = sub("Приоритетный: \(s.primary.isEmpty ? "нет" : s.primary)")
+            add("Нет", #selector(setPriority), to: prio, obj: "off", on: s.primary.isEmpty)
+            prio.addItem(.separator())
+            for srv in s.servers { add(srv.name, #selector(setPriority), to: prio, obj: srv.name, on: s.primary == srv.name) }
+            let modes = sub("Режим: \(s.mode)")
+            for (m, label) in [("rule", "rule — по правилам"), ("global", "global — всё через VPN"), ("direct", "direct — всё напрямую")] {
+                add(label, #selector(pickMode), to: modes, obj: m, on: s.mode == m)
+            }
         }
         menu.addItem(.separator())
         speedItem = menu.addItem(withTitle: speedTitle(), action: nil, keyEquivalent: "")
@@ -177,7 +248,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let t = Timer(timeInterval: 1, repeats: true) { _ in self.speedItem?.title = self.speedTitle() }
         RunLoop.main.add(t, forMode: .common)
         speedTimer = t
+        menu.addItem(.separator())
+        let rules = sub("Правила")
+        add("Вставить из буфера обмена", #selector(rulesFromClipboard), to: rules)
+        add("Из файла…", #selector(rulesFromFile), to: rules)
+        add("Встроенный набор ru (русское напрямую)", #selector(rulesPreset), to: rules)
         if loadControl().ui { add("Открыть панель", #selector(openPanel)) }
+        if s.up { add("Выключить VPN", #selector(vpnOff)) }
         menu.addItem(.separator())
         add("Выход", #selector(quit))
     }
@@ -187,6 +264,60 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuDidClose(_ menu: NSMenu) { speedTimer?.invalidate(); speedTimer = nil }
+
+    /// Tells the result of an action in the menu-bar title for a moment and refreshes the status.
+    func report(_ ok: Bool, _ what: String, _ detail: String = "") {
+        DispatchQueue.main.async {
+            if !ok {
+                let a = NSAlert(); a.messageText = "vpnc: \(what) не удалось"; a.informativeText = detail
+                NSApp.activate(ignoringOtherApps: true); a.runModal()
+            }
+            self.refresh()
+        }
+    }
+
+    @objc func pickServer(_ i: NSMenuItem) {
+        guard let name = i.representedObject as? String else { return }
+        DispatchQueue.global().async {
+            let ok = apiSend("PUT", "/proxies/PROXY", ["name": name])
+            self.report(ok, "выбор сервера")
+        }
+    }
+    @objc func pickMode(_ i: NSMenuItem) {
+        guard let m = i.representedObject as? String else { return }
+        DispatchQueue.global().async { self.report(apiSend("PATCH", "/configs", ["mode": m]), "смена режима") }
+    }
+    @objc func setPriority(_ i: NSMenuItem) {
+        guard let name = i.representedObject as? String else { return }
+        DispatchQueue.global().async { let r = runVpncAdmin(["config", name]); self.report(r.0, "приоритетный сервер", r.1) }
+    }
+    @objc func vpnOn() { DispatchQueue.global().async { let r = runVpncAdmin(["start"]); self.report(r.0, "включение VPN", r.1) } }
+    @objc func vpnOff() { DispatchQueue.global().async { let r = runVpncAdmin(["stop"]); self.report(r.0, "выключение VPN", r.1) } }
+
+    func importRules(_ source: String) {
+        DispatchQueue.global().async {
+            var r = runVpncAdmin(["rules", "import", source])
+            if r.0 { r = runVpncAdmin(["rules", "apply"]) }
+            self.report(r.0, "правила", r.1)
+        }
+    }
+    @objc func rulesPreset() { importRules("ru") }
+    @objc func rulesFromFile() {
+        let p = NSOpenPanel(); p.canChooseFiles = true; p.canChooseDirectories = false
+        NSApp.activate(ignoringOtherApps: true)
+        if p.runModal() == .OK, let u = p.url { importRules(u.path) }
+    }
+    @objc func rulesFromClipboard() {
+        guard let text = NSPasteboard.general.string(forType: .string), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            report(false, "правила", "Буфер обмена пуст: скопируйте список правил, ссылку или строку vpncr:…"); return
+        }
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // A URL or a vpncr: string is passed as is; anything else is rules text, kept in a temp file.
+        if (t.hasPrefix("http://") || t.hasPrefix("https://") || t.hasPrefix("vpncr:")) && !t.contains("\n") { importRules(t); return }
+        let f = NSTemporaryDirectory() + "vpnc-rules-\(getpid()).txt"
+        do { try text.write(toFile: f, atomically: true, encoding: .utf8) } catch { report(false, "правила", "не записать \(f)"); return }
+        importRules(f)
+    }
 
     @objc func openPanel() {
         if let u = URL(string: "http://\(loadControl().bind)/ui/") { NSWorkspace.shared.open(u) }
