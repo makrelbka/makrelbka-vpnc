@@ -1174,6 +1174,9 @@ configure_vpn() {
   select_rules_source
 
   ST_ENGINE="$ENGINE"
+  # The web panel is the only place for clicking servers/modes until the native console exists,
+  # so the simple wizard turns it on (loopback address); --advanced asks.
+  [[ "$advanced" == "1" ]] || ST_DASH="true"
   if [[ "$input_type" == "subscription" ]]; then
     if [[ "$advanced" == "1" ]]; then
       ST_DASH="$(select_dashboard_enabled)"
