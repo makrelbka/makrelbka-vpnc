@@ -1137,6 +1137,7 @@ configure_vpn() {
   ensure_cmd jq curl
   os_check_cmds
 
+  capture_base_ip
   # Engine: kept from the saved state (mihomo on a fresh install); asked only in --advanced.
   load_state
   new_engine="$ST_ENGINE"
@@ -1179,7 +1180,7 @@ configure_vpn() {
       [[ "$ST_DASH" == "true" ]] && ST_BIND="$(select_clash_api_bind)"
     fi
     if [[ "$ST_URL" != "$sub_url" ]]; then ST_PRIMARY=""; fi
-    if [[ "$advanced" == "1" && "$ENGINE" == "mihomo" ]]; then
+    if [[ "$ENGINE" == "mihomo" ]]; then
       log "Downloading subscription..."
       SUBSCRIPTION_TAGS_JSON="$(subscription_names "$sub_url")"
       [[ "$(jq 'length' <<<"$SUBSCRIPTION_TAGS_JSON")" -gt 0 ]] || die "Could not find any server in the subscription"
@@ -1227,10 +1228,43 @@ configure_vpn() {
   report_result
 }
 
+# Public IP seen before the service is (re)started, to tell when the tunnel is really up.
+capture_base_ip() {
+  BASE_IP="$(curl -fsS --max-time 5 https://api.ipify.org 2>/dev/null || true)"
+}
+
+# Waits (up to ~20 s) until the public IP differs from BASE_IP, i.e. traffic goes through the
+# tunnel; prints the last IP seen. Only api.ipify.org is used: it is not a direct-rule site.
+wait_tunnel_ip() {
+  local i ip=""
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    ip="$(curl -fsS --max-time 4 https://api.ipify.org 2>/dev/null || true)"
+    if [[ -n "$ip" && "$ip" != "${BASE_IP:-}" ]]; then echo "$ip"; return; fi
+    sleep 2
+  done
+  echo "$ip"
+}
+
+print_next_steps() {
+  local c
+  c="$(basename "$0")"
+  cat >&2 <<NEXT_EOF
+
+What next:
+  $c ip              where the traffic exits now (country, IP, path)
+  $c servers         list servers with delay        $c use <n|auto>   pick one
+  $c config          priority server (stay on it, fall back if it fails, return)
+  $c mode <rule|global|direct>   what goes through the VPN
+  $c rules import <file|url|vpncr:…>   change what bypasses the VPN; $c rules list
+  $c speed           download speed;  $c status;  $c help  (all commands)
+NEXT_EOF
+}
+
 report_result() {
   local current_ip
   os_service_is_active || die "$ENGINE failed to start. Run: $(basename "$0") logs"
-  current_ip="$(detect_public_ip)"
+  log "Waiting for the tunnel..."
+  current_ip="$(wait_tunnel_ip)"
   if [[ "$ST_MODE" == "subscription" ]]; then
     if [[ "$ENGINE" == "mihomo" ]]; then
       log "Subscription applied. mihomo refreshes it itself every ${SUBSCRIPTION_REFRESH_SEC}s."
@@ -1247,11 +1281,14 @@ report_result() {
   else
     echo "[INFO] Dashboard is disabled. Enable it via: $(basename "$0") reconfigure"
   fi
-  if [[ -n "$current_ip" ]]; then
-    echo "[INFO] Your current public IP: $current_ip"
+  if [[ -n "$current_ip" && "$current_ip" != "${BASE_IP:-}" ]]; then
+    echo "[INFO] Your public IP through the VPN: $current_ip (before: ${BASE_IP:-unknown})"
+  elif [[ -n "$current_ip" ]]; then
+    echo "[INFO] Public IP is still $current_ip, same as before: the tunnel may not be up yet — check with: $(basename "$0") ip"
   else
     echo "[INFO] Could not detect public IP automatically."
   fi
+  print_next_steps
 }
 
 # ---------------------------------------------------------------------------
@@ -1340,6 +1377,7 @@ subscribe_vpn() {
     return 0
   fi
 
+  capture_base_ip
   if run_root test -f "$STATE_FILE"; then
     [[ "$ST_URL" == "$url" ]] || ST_PRIMARY=""
   else
@@ -1790,6 +1828,10 @@ rules_text_to_json() {
 rules_to_json() {
   local content first
   content="$(cat)"
+  # a file (or URL) holding just a vpncr: string
+  if [[ "$(tr -d '[:space:]' <<<"$content")" == vpncr:* && "$(wc -l <<<"$content" | tr -d ' ')" -le 2 ]]; then
+    content="$(rules_decode_string "$(tr -d '[:space:]' <<<"$content")")"
+  fi
   first="$(tr -d '[:space:]' <<<"$content" | cut -c1)"
   if [[ "$first" == "{" ]]; then
     jq -e '.rules and (.rules | type == "array")' <<<"$content" >/dev/null 2>&1 \
