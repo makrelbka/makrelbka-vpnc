@@ -35,6 +35,8 @@ VPNC_OS="$(detect_os)"
 source "$VPNC_LIB_DIR/${VPNC_OS}.sh"
 # shellcheck source=../lib/singbox.sh
 source "$VPNC_LIB_DIR/singbox.sh"
+# shellcheck source=../lib/console.sh
+source "$VPNC_LIB_DIR/console.sh"
 # shellcheck source=../lib/guard.sh
 source "$VPNC_LIB_DIR/guard.sh"
 
@@ -90,6 +92,9 @@ main() {
       ;;
     speed)
       cmd_speed "${2:-all}"
+      ;;
+    console)
+      cmd_console "${2:-}"
       ;;
     dashboard)
       cmd_dashboard
