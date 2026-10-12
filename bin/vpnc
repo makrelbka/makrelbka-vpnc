@@ -19,15 +19,12 @@ else
   VPNC_LIB_DIR="${VPNC_LIB_DIR:-/usr/local/lib/vpnc}"
 fi
 
-# Default the rules seed to the bundled template so a fresh install/reinstall doesn't
-# start with empty routing rules — only kicks in while $RULES_FILE doesn't exist yet
-# (see seed_rules_file_if_missing in common.sh) and only if the caller hasn't set
-# their own VPNC_RULES_SEED_PATH/URL.
+# A fresh install starts with the bundled `ru` preset (Russian sites and popular services go
+# direct) — only while $RULES_FILE doesn't exist yet (see seed_rules_file_if_missing in
+# common.sh) and only if the caller hasn't set their own VPNC_RULES_SEED_PATH/URL.
 if [[ -z "${VPNC_RULES_SEED_PATH:-}" && -z "${VPNC_RULES_SEED_URL:-}" ]]; then
-  if [[ -f "$VPNC_LIB_DIR/vpnc-rules.default.json" ]]; then
-    export VPNC_RULES_SEED_PATH="$VPNC_LIB_DIR/vpnc-rules.default.json"
-  elif [[ -f "$VPNC_LIB_DIR/../vpnc-rules.local.json" ]]; then
-    export VPNC_RULES_SEED_PATH="$VPNC_LIB_DIR/../vpnc-rules.local.json"
+  if [[ -f "$VPNC_LIB_DIR/vpnc-rules.ru.json" ]]; then
+    export VPNC_RULES_SEED_PATH="$VPNC_LIB_DIR/vpnc-rules.ru.json"
   fi
 fi
 
@@ -36,8 +33,12 @@ source "$VPNC_LIB_DIR/common.sh"
 VPNC_OS="$(detect_os)"
 # shellcheck source=../lib/linux.sh
 source "$VPNC_LIB_DIR/${VPNC_OS}.sh"
+# shellcheck source=../lib/singbox.sh
+source "$VPNC_LIB_DIR/singbox.sh"
 # shellcheck source=../lib/guard.sh
 source "$VPNC_LIB_DIR/guard.sh"
+
+engine_init   # which engine this install runs (from control.json), sets paths and service names
 
 # Re-evaluate now that OS_DEFAULT_CLASH_BIND is known.
 CLASH_API_BIND="${VPNC_CLASH_API_BIND:-$OS_DEFAULT_CLASH_BIND}"
@@ -47,7 +48,7 @@ main() {
 
   case "$cmd" in
     configure|reconfigure)
-      configure_vpn
+      configure_vpn "${2:-}"
       ;;
     subscribe)
       subscribe_vpn "${2:-}"
@@ -56,10 +57,11 @@ main() {
       case "${2:-}" in
         edit) cmd_rules_edit ;;
         import) cmd_rules_import "${3:-}" ;;
+        share) cmd_rules_share "${3:-}" ;;
         list) cmd_rules_list ;;
         toggle) cmd_rules_toggle "${3:-}" "${4:-}" ;;
         apply) cmd_rules_apply ;;
-        *) die "Usage: $(basename "$0") rules {edit|import|list|toggle|apply}" ;;
+        *) die "Usage: $(basename "$0") rules {edit|import|share|list|toggle|apply}" ;;
       esac
       ;;
     primary)

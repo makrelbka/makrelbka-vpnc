@@ -1,0 +1,199 @@
+{
+  "rules": [
+    {
+      "name": "VK / Mail.ru / OK / MAX",
+      "switch": true,
+      "outbound": "direct",
+      "domain_suffix": [
+        "vk.com",
+        "vk.ru",
+        "vk.me",
+        "vk.cc",
+        "vk.team",
+        "vk.company",
+        "vkontakte.ru",
+        "userapi.com",
+        "vk-cdn.net",
+        "vk-portal.net",
+        "vkuseraudio.net",
+        "vkuservideo.net",
+        "vkuserlive.net",
+        "vk-apps.com",
+        "vkvideo.ru",
+        "vkplay.ru",
+        "vkcache.com",
+        "cdn-vk.com",
+        "mycdn.me",
+        "ok.ru",
+        "odnoklassniki.ru",
+        "okcdn.ru",
+        "mail.ru",
+        "imgsmail.ru",
+        "mradx.net",
+        "my.com",
+        "tamtam.chat",
+        "max.ru",
+        "oneme.ru"
+      ]
+    },
+    {
+      "name": "Yandex",
+      "switch": true,
+      "outbound": "direct",
+      "domain_suffix": [
+        "yandex.ru",
+        "yandex.com",
+        "yandex.net",
+        "yandex.by",
+        "yandex.kz",
+        "yandex.uz",
+        "yandex.com.tr",
+        "yandex.eu",
+        "yandex.tech",
+        "yandex.cloud",
+        "yandexcloud.net",
+        "yastatic.net",
+        "yandexwebcache.net",
+        "ya.ru",
+        "ya.cc",
+        "yadi.sk",
+        "yango.com",
+        "kinopoisk.ru",
+        "kinopoisk.dev"
+      ]
+    },
+    {
+      "name": "Marketplaces / delivery",
+      "switch": true,
+      "outbound": "direct",
+      "domain_suffix": [
+        "ozon.ru",
+        "ozone.ru",
+        "ozonusercontent.com",
+        "ozon.travel",
+        "wildberries.ru",
+        "wb.ru",
+        "wbbasket.ru",
+        "wbstatic.net",
+        "wbcontent.net",
+        "avito.ru",
+        "avito.st",
+        "megamarket.ru",
+        "sbermarket.ru",
+        "lamoda.ru",
+        "dns-shop.ru",
+        "aliexpress.ru",
+        "cdek.ru",
+        "pochta.ru"
+      ]
+    },
+    {
+      "name": "Gov / banks / payments",
+      "switch": true,
+      "outbound": "direct",
+      "domain_suffix": [
+        "gosuslugi.ru",
+        "gu-st.ru",
+        "mos.ru",
+        "nalog.gov.ru",
+        "sber.ru",
+        "sberbank.ru",
+        "sberbank.com",
+        "sberdevices.ru",
+        "tbank.ru",
+        "tbank-online.com",
+        "tinkoff.ru",
+        "tcsbank.ru",
+        "tcs-cdn.ru",
+        "t-j.ru",
+        "alfabank.ru",
+        "vtb.ru",
+        "gazprombank.ru",
+        "raiffeisen.ru",
+        "psbank.ru",
+        "mironline.ru",
+        "nspk.ru",
+        "yoomoney.ru",
+        "yookassa.ru",
+        "qiwi.com",
+        "cloudpayments.ru"
+      ]
+    },
+    {
+      "name": "RU media / video",
+      "switch": true,
+      "outbound": "direct",
+      "domain_suffix": [
+        "rutube.ru",
+        "ivi.ru",
+        "ivi.tv",
+        "okko.tv",
+        "wink.ru",
+        "more.tv",
+        "premier.one",
+        "smotrim.ru",
+        "dzen.ru"
+      ]
+    },
+    {
+      "name": "RU misc",
+      "switch": true,
+      "outbound": "direct",
+      "domain_suffix": [
+        "hh.ru",
+        "2gis.com",
+        "2gis.ru",
+        "2gis.ae",
+        "rzd.ru",
+        "rostelecom.ru",
+        "speedtest.rt.ru",
+        "2ip.ru",
+        "2ip.io",
+        "ngenix.net",
+        "kaspersky.com",
+        "drweb.com",
+        "bitrix24.com",
+        "bitrix24.ru"
+      ]
+    },
+    {
+      "name": "Russian TLDs",
+      "switch": true,
+      "outbound": "direct",
+      "domain_suffix": [
+        "ru",
+        "su",
+        "xn--p1ai",
+        "xn--80asehdb",
+        "xn--80aswg"
+      ]
+    },
+    {
+      "name": "Local networks",
+      "switch": true,
+      "outbound": "direct",
+      "ip_cidr": [
+        "127.0.0.0/8",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "100.64.0.0/10",
+        "169.254.0.0/16"
+      ]
+    },
+    {
+      "name": "Russian apps",
+      "switch": true,
+      "outbound": "direct",
+      "process_name": [
+        "Yandex",
+        "Yandex Music",
+        "Yandex Telemost",
+        "Telemost",
+        "VK Messenger",
+        "VK Teams",
+        "Max"
+      ]
+    }
+  ]
+}

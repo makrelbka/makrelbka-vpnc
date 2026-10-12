@@ -111,10 +111,10 @@ The installer also normalizes `PATH` for regular users and includes common `sbin
 ## Service / VPN management
 
 ```bash
-vpnc configure
+vpnc configure [--advanced]
 vpnc reconfigure
 vpnc subscribe [url]
-vpnc rules {edit|list|toggle|apply}
+vpnc rules {edit|import|share|list|toggle|apply}
 vpnc status
 vpnc start
 vpnc stop
@@ -124,6 +124,29 @@ vpnc show-config
 ```
 
 (`makrelbka-vpnc` still works as a compatibility alias for all of the above.)
+
+## Quick setup and `--advanced`
+
+`vpnc configure` asks for one thing: paste a subscription URL, a server key (`vless://`, `ss://`)
+or a JSON config — the type is detected. Then the rules: Enter applies the built-in `ru` preset
+(Russian sites and popular services go direct) or keeps the rules you already have; you can also
+give a file, a URL, a `vpncr:` string or a preset name. `vpnc configure --advanced` (`-a`) also
+asks the input type, users (Linux), dashboard, the priority server and the **engine**: mihomo
+(default) or sing-box (legacy, for backward compatibility; downloaded only if chosen; no priority
+server and no automatic subscription refresh). Switching the engine removes the old one.
+
+Rules can be plain text, one entry per line (`#` comment; no prefix = direct, `+` = through the VPN):
+
+```
+mts.ru            # domain (and subdomains)
+10.0.0.0/8        # network
++youtube.com      # via VPN
+process:Slack
+port:22
+```
+
+`vpnc rules import <file|url|vpncr:…|ru>` loads them; `vpnc rules share [file]` prints a short
+`vpncr:` string (gzip + base64url) to pass the same rules on.
 
 ## Subscription mode
 

@@ -35,6 +35,9 @@ SUBSCRIPTION_REFRESH_SEC="${VPNC_SUBSCRIPTION_REFRESH_SEC:-300}"
 CONTROL_BIND_DEFAULT="${VPNC_CONTROL_BIND:-127.0.0.1:9099}"
 MIHOMO_BIN="/usr/local/bin/mihomo"
 PROVIDERS_DIR="${CONFIG_DIR}/providers"
+# Engine: mihomo (default) or sing-box (legacy, `configure --advanced`). engine_setup switches
+# the paths and the OS service identity; bin/vpnc runs engine_init after loading the OS layer.
+ENGINE="mihomo"
 PROBE_URL="https://www.gstatic.com/generate_204"
 # Torrent-only / whitelist-CDN nodes of the provider, never wanted in the pool (same as clash/gen.py).
 SUB_EXCLUDE="Торрент|Белые списки"
@@ -588,6 +591,36 @@ read_json_payload() {
   echo "$payload"
 }
 
+# detect_input_kind TEXT — what the user pasted: subscription (http/https URL), url (vless:// or
+# ss:// key), json (starts with "{"), or unknown.
+detect_input_kind() {
+  case "$1" in
+    http://*|https://*) echo "subscription" ;;
+    vless://*|ss://*) echo "url" ;;
+    "{"*) echo "json" ;;
+    *) echo "unknown" ;;
+  esac
+}
+
+# Single prompt of the simple wizard: sets INPUT_KIND and INPUT_VALUE. Accepts the value itself
+# or a path to a file holding it; a multi-line JSON paste is read to its end.
+read_any_input() {
+  local line more
+  echo >&2
+  read -r -p "Paste a subscription URL, a server key (vless:// or ss://) or a JSON config: " line
+  line="$(sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' <<<"$line")"
+  [[ -n "$line" ]] || die "Nothing pasted"
+  if [[ -f "$line" ]]; then line="$(cat "$line")"; fi
+  while [[ "${line:0:1}" == "{" ]] && ! jq -e . >/dev/null 2>&1 <<<"$line"; do
+    IFS= read -r -t 1 more || break
+    line="${line}"$'\n'"${more}"
+  done
+  INPUT_KIND="$(detect_input_kind "$line")"
+  INPUT_VALUE="$line"
+  [[ "$INPUT_KIND" != "unknown" ]] \
+    || die "Not recognized. Expected https://… (subscription), vless://… or ss://… (server key), or a JSON config."
+}
+
 select_input_type() {
   local choice
   while true; do
@@ -689,50 +722,96 @@ default_rules_candidate_path() {
   echo "${home}/vpnc-rules.json"
 }
 
-# Interactive rules-source prompt, run once during configure/reconfigure (never during
-# the unattended `subscribe` background refresh). Delegates to cmd_rules_import, which
-# validates the JSON and keeps a timestamped backup of whatever was there before.
+# Rules prompt of the wizard (never in the unattended refresh): Enter = keep the current rules,
+# or the built-in `ru` preset when there are none; otherwise a file, a URL, a vpncr: string
+# or a preset name. Formats are detected by content (see cmd_rules_import).
 select_rules_source() {
-  local default_path choice current_count
-  default_path="$(default_rules_candidate_path)"
-
+  local src
   echo >&2
-  echo "Direct-vs-VPN rules (which domains/apps/ports bypass the VPN):" >&2
   if run_root test -f "$RULES_FILE"; then
-    current_count="$(run_root jq '.rules | length' "$RULES_FILE" 2>/dev/null || echo '?')"
-    echo "  Current: $current_count rule group(s) already set (${RULES_FILE})." >&2
+    echo "Rules (what bypasses the VPN): $(run_root jq '.rules | length' "$RULES_FILE" 2>/dev/null || echo '?') group(s) set." >&2
+    read -r -p "File, URL, vpncr: string or preset name (Enter = keep current): " src
+    [[ -z "$src" ]] || cmd_rules_import "$src"
+  else
+    echo "Rules (what bypasses the VPN):" >&2
+    read -r -p "File, URL, vpncr: string or preset name (Enter = built-in 'ru': Russian sites and popular services go direct): " src
+    cmd_rules_import "${src:-ru}"
   fi
-  echo "  1) Skip for now (keep as-is)" >&2
-  echo "  2) I put a file at ${default_path} — use it" >&2
-  echo "  3) Download from a URL" >&2
-  echo "  4) Use a local file path" >&2
-  read -r -p "Enter number [1-4] (default: 1): " choice
-  choice="${choice:-1}"
+}
 
-  case "$choice" in
-    1)
-      return
-      ;;
-    2)
-      [[ -f "$default_path" ]] || die "No file found at $default_path"
-      cmd_rules_import "$default_path"
-      ;;
-    3)
-      local url
-      read -r -p "Rules URL: " url
-      [[ -n "$url" ]] || die "URL is required"
-      cmd_rules_import "$url"
-      ;;
-    4)
-      local path
-      read -r -p "Rules file path: " path
-      [[ -n "$path" ]] || die "Path is required"
-      cmd_rules_import "$path"
-      ;;
-    *)
-      warn "Invalid choice, skipping rules import"
-      ;;
+# ---------------------------------------------------------------------------
+# Engines (mihomo default; sing-box legacy, see lib/singbox.sh)
+# ---------------------------------------------------------------------------
+
+engine_bin() {
+  if [[ "$ENGINE" == "sing-box" ]]; then echo "${SINGBOX_BIN:-/usr/local/bin/sing-box}"; else echo "$MIHOMO_BIN"; fi
+}
+
+# Arguments the service passes to the engine binary.
+engine_run_args() {
+  if [[ "$ENGINE" == "sing-box" ]]; then echo "run -D /etc/sing-box -c /etc/sing-box/config.json"
+  else echo "-d ${CONFIG_DIR}"; fi
+}
+
+engine_setup() {
+  ENGINE="$1"
+  if [[ "$ENGINE" == "sing-box" ]]; then CONFIG_FILE="/etc/sing-box/config.json"; else CONFIG_FILE="${CONFIG_DIR}/config.yaml"; fi
+  os_engine_vars "$ENGINE"
+}
+
+# Engine from control.json (readable without sudo); mihomo when unknown.
+engine_init() {
+  local e=""
+  if [[ -r "$CONTROL_FILE" ]]; then e="$(jq -r '.engine // ""' "$CONTROL_FILE" 2>/dev/null || true)"; fi
+  [[ "$e" == "sing-box" ]] || e="mihomo"
+  engine_setup "$e"
+}
+
+build_engine_config() {
+  if [[ "$ENGINE" == "sing-box" ]]; then build_singbox_config; else build_mihomo_config; fi
+}
+
+require_mihomo() {
+  [[ "$ENGINE" != "sing-box" ]] || die "$1 works with the mihomo engine only (current: sing-box, legacy). Switch: $(basename "$0") configure --advanced"
+}
+
+select_engine() {
+  local choice
+  echo >&2
+  echo "Engine:" >&2
+  echo "  1) mihomo (recommended)" >&2
+  echo "  2) sing-box (legacy, backward compatibility: no priority server, no automatic subscription refresh)" >&2
+  read -r -p "Enter number [1-2] (default: ${1:-1}): " choice
+  case "${choice:-${1:-1}}" in
+    2) echo "sing-box" ;;
+    *) echo "mihomo" ;;
   esac
+}
+
+# Stops and removes the OTHER engine's service, config and binary (after a switch or when an
+# old sing-box install is found next to mihomo). Idempotent; state and rules are kept.
+engine_cleanup() {
+  local other="$1" bin
+  os_engine_cleanup "$other"
+  if [[ "$other" == "sing-box" ]]; then
+    clear_legacy_sing_box_routing
+    run_root rm -rf /etc/sing-box
+    bin="${SINGBOX_BIN:-/usr/local/bin/sing-box}"
+  else
+    run_root rm -rf "$PROVIDERS_DIR" "${CONFIG_DIR}/config.yaml" "${CONFIG_DIR}"/config.backup-*.yaml
+    bin="$MIHOMO_BIN"
+  fi
+  run_root rm -f "$bin"
+}
+
+# True when the other engine has anything installed (binary, config dir or service file).
+engine_leftover() {
+  local other="$1"
+  if [[ "$other" == "sing-box" ]]; then
+    [[ -e "${SINGBOX_BIN:-/usr/local/bin/sing-box}" || -d /etc/sing-box ]] || os_engine_installed sing-box
+  else
+    [[ -e "$MIHOMO_BIN" ]] || os_engine_installed mihomo
+  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -745,7 +824,7 @@ select_rules_source() {
 # Loads the state file into ST_* globals (defaults when there is no file yet).
 load_state() {
   ST_MODE=""; ST_SCOPE="all"; ST_UIDS='[]'; ST_DASH="false"; ST_BIND="$CLASH_API_BIND"
-  ST_SECRET=""; ST_URL=""; ST_PRIMARY=""; ST_PROXY="null"
+  ST_SECRET=""; ST_URL=""; ST_PRIMARY=""; ST_PROXY="null"; ST_ENGINE="mihomo"; ST_SBOUT="null"
   run_root test -f "$STATE_FILE" || return 0
   local s
   s="$(run_root cat "$STATE_FILE")"
@@ -758,6 +837,8 @@ load_state() {
   ST_URL="$(jq -r '.url // ""' <<<"$s")"
   ST_PRIMARY="$(jq -r '.primary // ""' <<<"$s")"
   ST_PROXY="$(jq -c '.proxy // null' <<<"$s")"
+  ST_ENGINE="$(jq -r 'if .engine == "sing-box" then "sing-box" else "mihomo" end' <<<"$s")"
+  ST_SBOUT="$(jq -c '.outbound // null' <<<"$s")"
   # Mode was not stored by older installs: a saved subscription URL means subscription.
   if [[ -z "$ST_MODE" ]]; then
     if [[ -n "$ST_URL" ]]; then ST_MODE="subscription"; else ST_MODE="single"; fi
@@ -772,10 +853,11 @@ save_state() {
     --arg mode "$ST_MODE" --arg user_scope "$ST_SCOPE" --argjson include_uids "$ST_UIDS" \
     --argjson dashboard_enabled "$ST_DASH" --arg clash_api_bind "$ST_BIND" \
     --arg api_secret "$ST_SECRET" --arg url "$ST_URL" --arg primary "$ST_PRIMARY" \
-    --argjson proxy "$ST_PROXY" '
+    --argjson proxy "$ST_PROXY" --arg engine "$ST_ENGINE" --argjson outbound "$ST_SBOUT" '
     {mode: $mode, user_scope: $user_scope, include_uids: $include_uids,
      dashboard_enabled: $dashboard_enabled, clash_api_bind: $clash_api_bind,
-     api_secret: $api_secret, url: $url, primary: $primary, proxy: $proxy}
+     api_secret: $api_secret, url: $url, primary: $primary, proxy: $proxy,
+     engine: $engine, outbound: $outbound}
   ' > "$tmp"
   run_root install -d -m 0755 "$CONFIG_DIR"
   run_root install -m 0600 "$tmp" "$STATE_FILE"
@@ -818,8 +900,8 @@ write_control_file() {
   local tmp
   control_endpoint
   tmp="$(mktemp)"
-  jq -n --arg bind "$CTL_BIND" --arg secret "$CTL_SECRET" --argjson ui "$ST_DASH" \
-    '{bind: $bind, secret: $secret, ui: $ui}' > "$tmp"
+  jq -n --arg bind "$CTL_BIND" --arg secret "$CTL_SECRET" --argjson ui "$ST_DASH" --arg engine "$ST_ENGINE" \
+    '{bind: $bind, secret: $secret, ui: $ui, engine: $engine}' > "$tmp"
   if [[ -n "${OS_CONTROL_FILE_GROUP:-}" ]]; then
     run_root install -m 0640 -g "$OS_CONTROL_FILE_GROUP" "$tmp" "$CONTROL_FILE"
   else
@@ -982,29 +1064,35 @@ build_mihomo_config() {
 # (no restart, so a refresh or a rules change does not cut connections); restarts the
 # service when it is not running, the API call fails, or `restart` is passed.
 apply_config() {
-  local force="${1:-}" tmp errf backup
+  local force="${1:-}" tmp errf backup check_ok
   tmp="$(mktemp)"; errf="$(mktemp)"
   cat > "$tmp"
   run_root install -d -m 0755 "$CONFIG_DIR"
-  run_root install -d -m 0700 "$PROVIDERS_DIR"
-
-  if ! run_root "$MIHOMO_BIN" -t -d "$CONFIG_DIR" -f "$tmp" >/dev/null 2>"$errf"; then
-    grep -E 'level=(error|fatal)|error' "$errf" >&2 || cat "$errf" >&2
+  check_ok=0
+  if [[ "$ENGINE" == "sing-box" ]]; then
+    run_root install -d -m 0755 "$(dirname "$CONFIG_FILE")"
+    run_root "$(engine_bin)" check -c "$tmp" >/dev/null 2>"$errf" && check_ok=1
+  else
+    run_root install -d -m 0700 "$PROVIDERS_DIR"
+    run_root "$MIHOMO_BIN" -t -d "$CONFIG_DIR" -f "$tmp" >/dev/null 2>"$errf" && check_ok=1
+  fi
+  if [[ "$check_ok" != "1" ]]; then
+    grep -E 'level=(error|fatal)|error|ERROR|FATAL' "$errf" >&2 || cat "$errf" >&2
     rm -f "$tmp" "$errf"
-    die "mihomo rejected the generated config"
+    die "$ENGINE rejected the generated config"
   fi
   rm -f "$errf"
 
   if run_root test -f "$CONFIG_FILE"; then
-    backup="${CONFIG_DIR}/config.backup-$(date +%Y%m%d-%H%M%S).yaml"
+    backup="$(dirname "$CONFIG_FILE")/config.backup-$(date +%Y%m%d-%H%M%S).${CONFIG_FILE##*.}"
     run_root cp "$CONFIG_FILE" "$backup"
     # keep the five newest backups
-    run_root sh -c "ls -1t '${CONFIG_DIR}'/config.backup-*.yaml 2>/dev/null | tail -n +6 | xargs rm -f"
+    run_root sh -c "ls -1t '$(dirname "$CONFIG_FILE")'/config.backup-*.${CONFIG_FILE##*.} 2>/dev/null | tail -n +6 | xargs rm -f"
   fi
   run_root install -m 0600 "$tmp" "$CONFIG_FILE"
   rm -f "$tmp"
 
-  if [[ "$force" != "restart" ]] && os_service_is_active \
+  if [[ "$force" != "restart" && "$ENGINE" == "mihomo" ]] && os_service_is_active \
      && api_call PUT "/configs?force=true" "$(jq -cn --arg p "$CONFIG_FILE" '{path: $p, payload: ""}')" >/dev/null 2>&1; then
     log "Config re-read by the running mihomo (no restart)"
     return 0
@@ -1017,7 +1105,7 @@ apply_config() {
 rebuild_and_apply() {
   load_state
   [[ -n "$ST_MODE" ]] && run_root test -f "$STATE_FILE" || die "Configure the VPN first: $(basename "$0") configure or subscribe <url>"
-  build_mihomo_config | apply_config "${1:-}"
+  build_engine_config | apply_config "${1:-}"
 }
 
 # Names of the servers in a subscription as a JSON array (what the provider will expose),
@@ -1035,58 +1123,94 @@ subscription_names() {
   done <<<"$text" | jq -R . | jq -s .
 }
 
+# `configure` — simple wizard (one pasted value is auto-detected, then the rules; everything
+# else keeps the saved value or the default). `configure --advanced` asks for the input type,
+# user scope, dashboard and the priority server too.
 configure_vpn() {
+  local other_engine advanced=0 input_type uri json_payload mode="vless" outbound sub_url="" new_engine
+  case "${1:-}" in
+    --advanced|-a|advanced) advanced=1 ;;
+    "") ;;
+    *) die "Usage: $(basename "$0") configure [--advanced]" ;;
+  esac
   ensure_runtime_dependencies
-  ensure_cmd jq curl "$MIHOMO_BIN"
+  ensure_cmd jq curl
   os_check_cmds
 
-  local input_type uri json_payload mode outbound sub_url dashboard_enabled user_scope include_uids_json
+  # Engine: kept from the saved state (mihomo on a fresh install); asked only in --advanced.
+  load_state
+  new_engine="$ST_ENGINE"
+  [[ "$advanced" == "1" ]] && new_engine="$(select_engine "$([[ "$ST_ENGINE" == "sing-box" ]] && echo 2 || echo 1)")"
+  engine_setup "$new_engine"
+  if [[ "$ENGINE" == "sing-box" ]]; then install_singbox; fi
+  ensure_cmd "$(engine_bin)"
 
-  # One question at a time: choose a format, paste it right away, only then move on to
-  # rules, users and the dashboard.
-  input_type="$(select_input_type)"
+  if [[ "$advanced" == "1" ]]; then
+    input_type="$(select_input_type)"
+    case "$input_type" in
+      subscription) sub_url="$(read_subscription_url)" ;;
+      url) echo; read -r -p "Paste VPN URL: " uri ;;
+      *) mode="$(select_mode)"; json_payload="$(read_json_payload)" ;;
+    esac
+  else
+    read_any_input
+    input_type="$INPUT_KIND"
+    case "$input_type" in
+      subscription) sub_url="$INPUT_VALUE" ;;
+      url) uri="$INPUT_VALUE" ;;
+      *) json_payload="$INPUT_VALUE" ;;
+    esac
+  fi
   case "$input_type" in
-    subscription)
-      ensure_cmd base64
-      sub_url="$(read_subscription_url)"
-      ;;
+    subscription) ensure_cmd base64 ;;
     url)
-      echo
-      read -r -p "Paste VPN URL: " uri
       [[ "$(detect_uri_scheme "$uri")" != "unknown" ]] || die "Unsupported URI scheme. Expected vless:// or ss://"
       outbound="$(build_outbound_from_uri "$uri")"
       ;;
-    *)
-      mode="$(select_mode)"
-      json_payload="$(read_json_payload)"
-      outbound="$(build_outbound_from_json "$json_payload" "$mode")"
-      ;;
+    *) outbound="$(build_outbound_from_json "$json_payload" "$mode")" ;;
   esac
 
-  # Asked once here (never during the unattended refresh) for both paths.
   select_rules_source
 
-  load_state
+  ST_ENGINE="$ENGINE"
   if [[ "$input_type" == "subscription" ]]; then
-    dashboard_enabled="$(select_dashboard_enabled)"
-    [[ "$dashboard_enabled" == "true" ]] && CLASH_API_BIND="$(select_clash_api_bind)"
-    log "Downloading subscription..."
-    SUBSCRIPTION_TAGS_JSON="$(subscription_names "$sub_url")"
-    [[ "$(jq 'length' <<<"$SUBSCRIPTION_TAGS_JSON")" -gt 0 ]] || die "Could not find any server in the subscription"
-    SUB_PRIMARY="$ST_PRIMARY"
-    select_primary_server
-    ST_MODE="subscription"; ST_SCOPE="all"; ST_UIDS='[]'; ST_URL="$sub_url"
-    ST_PRIMARY="$SUB_PRIMARY"; ST_PROXY="null"
+    if [[ "$advanced" == "1" ]]; then
+      ST_DASH="$(select_dashboard_enabled)"
+      [[ "$ST_DASH" == "true" ]] && ST_BIND="$(select_clash_api_bind)"
+    fi
+    if [[ "$ST_URL" != "$sub_url" ]]; then ST_PRIMARY=""; fi
+    if [[ "$advanced" == "1" && "$ENGINE" == "mihomo" ]]; then
+      log "Downloading subscription..."
+      SUBSCRIPTION_TAGS_JSON="$(subscription_names "$sub_url")"
+      [[ "$(jq 'length' <<<"$SUBSCRIPTION_TAGS_JSON")" -gt 0 ]] || die "Could not find any server in the subscription"
+      SUB_PRIMARY="$ST_PRIMARY"
+      select_primary_server
+      ST_PRIMARY="$SUB_PRIMARY"
+    fi
+    ST_MODE="subscription"; ST_SCOPE="all"; ST_UIDS='[]'; ST_URL="$sub_url"; ST_PROXY="null"
   else
-    user_scope="$(select_user_scope)"
-    include_uids_json='[]'
-    [[ "$user_scope" == "selected" ]] && include_uids_json="$(read_selected_user_uids)"
-    dashboard_enabled="$(select_dashboard_enabled)"
-    [[ "$dashboard_enabled" == "true" ]] && CLASH_API_BIND="$(select_clash_api_bind)"
-    ST_MODE="single"; ST_SCOPE="$user_scope"; ST_UIDS="$include_uids_json"; ST_URL=""; ST_PRIMARY=""
+    if [[ "$advanced" == "1" ]]; then
+      ST_SCOPE="$(select_user_scope)"
+      ST_UIDS='[]'
+      [[ "$ST_SCOPE" == "selected" ]] && ST_UIDS="$(read_selected_user_uids)"
+      ST_DASH="$(select_dashboard_enabled)"
+      [[ "$ST_DASH" == "true" ]] && ST_BIND="$(select_clash_api_bind)"
+    fi
+    ST_MODE="single"; ST_URL=""; ST_PRIMARY=""
+    ST_SBOUT="$outbound"
     ST_PROXY="$(sb_outbound_to_mihomo <<<"$outbound")" || die "This server type cannot be converted for mihomo"
   fi
-  ST_DASH="$dashboard_enabled"; ST_BIND="$CLASH_API_BIND"
+  [[ "$input_type" == "subscription" ]] && ST_SBOUT="null"
+  [[ "$ENGINE" == "sing-box" ]] && ST_PRIMARY=""
+
+  # The other engine (a legacy sing-box next to mihomo, or mihomo after a switch) must go
+  # before the new one starts: both want the TUN.
+  other_engine="mihomo"; [[ "$ENGINE" == "mihomo" ]] && other_engine="sing-box"
+  if engine_leftover "$other_engine"; then
+    log "Removing the $other_engine engine (service, config, binary)"
+    engine_cleanup "$other_engine"
+  fi
+  engine_setup "$ENGINE"
 
   save_state
   os_service_write
@@ -1099,16 +1223,20 @@ configure_vpn() {
   fi
   os_service_reload
   os_service_enable >/dev/null
-  build_mihomo_config | apply_config restart
+  build_engine_config | apply_config restart
   report_result
 }
 
 report_result() {
   local current_ip
-  os_service_is_active || die "mihomo failed to start. Run: $(basename "$0") logs"
+  os_service_is_active || die "$ENGINE failed to start. Run: $(basename "$0") logs"
   current_ip="$(detect_public_ip)"
   if [[ "$ST_MODE" == "subscription" ]]; then
-    log "Subscription applied. mihomo refreshes it itself every ${SUBSCRIPTION_REFRESH_SEC}s."
+    if [[ "$ENGINE" == "mihomo" ]]; then
+      log "Subscription applied. mihomo refreshes it itself every ${SUBSCRIPTION_REFRESH_SEC}s."
+    else
+      log "Subscription applied (sing-box does not refresh it on its own: $(basename "$0") refresh)."
+    fi
   elif [[ "$ST_SCOPE" == "selected" ]]; then
     log "VPN config applied. Selected-users mode uses Linux nftables + ip rule by UID."
   else
@@ -1191,15 +1319,21 @@ seed_rules_file_if_missing() {
 # reusing the saved dashboard choice (asked once when there is no saved state).
 subscribe_vpn() {
   ensure_runtime_dependencies
-  ensure_cmd jq curl "$MIHOMO_BIN"
+  ensure_cmd jq curl
   os_check_cmds
 
   local url="${1:-}" dashboard_enabled
   load_state
+  ensure_cmd "$(engine_bin)"
 
   if [[ -z "$url" ]]; then
     [[ "$ST_MODE" == "subscription" && -n "$ST_URL" ]] \
       || die "No saved subscription. Usage: $(basename "$0") subscribe <url>"
+    if [[ "$ENGINE" == "sing-box" ]]; then
+      build_engine_config | apply_config restart
+      log "Subscription re-downloaded, sing-box restarted"
+      return 0
+    fi
     api_call PUT /providers/proxies/sub >/dev/null \
       || die "Could not reach mihomo's API; is the service running? ($(basename "$0") status)"
     log "Subscription refresh requested (servers are replaced in place, connections stay)"
@@ -1222,7 +1356,7 @@ subscribe_vpn() {
   remove_custom_nft_files
   os_service_reload
   os_service_enable >/dev/null
-  build_mihomo_config | apply_config
+  build_engine_config | apply_config
   report_result
 }
 
@@ -1231,6 +1365,7 @@ subscribe_vpn() {
 # requests stop getting answers, returns after a hold time and a few good probes.
 cmd_primary() {
   local arg="${1:-}" names n=0 name target=""
+  require_mihomo "primary"
   ensure_cmd jq curl
   load_state
   [[ "$ST_MODE" == "subscription" && -n "$ST_URL" ]] \
@@ -1253,7 +1388,7 @@ cmd_primary() {
 
   ST_PRIMARY="$target"
   save_state
-  build_mihomo_config | apply_config
+  build_engine_config | apply_config
   if [[ -n "$target" ]]; then log "Priority server: $target"; else log "Priority server cleared"; fi
 }
 
@@ -1316,6 +1451,7 @@ primary_name() {
 
 cmd_servers() {
   local list chain active primary
+  require_mihomo "servers"
   api_call GET /configs >/dev/null 2>&1 || die "mihomo API is unreachable; is the service running? ($(basename "$0") status)"
   chain="$(active_chain)"; active="${chain##* → }"
   primary="$(primary_name)"
@@ -1335,6 +1471,7 @@ cmd_servers() {
 
 cmd_ping() {
   local arg="${1:-}" name out names delay
+  require_mihomo "ping"
   api_call GET /configs >/dev/null 2>&1 || die "mihomo API is unreachable; is the service running? ($(basename "$0") status)"
   if [[ -n "$arg" ]]; then
     name="$(resolve_server "$arg")"
@@ -1393,6 +1530,7 @@ cmd_use() {
 # `vpnc config [name|number|off]` — the priority server. Without an argument: pick from a list.
 cmd_config() {
   local arg="${1:-}"
+  require_mihomo "config"
   if [[ -n "$arg" ]]; then
     cmd_primary "$arg"
     return
@@ -1410,7 +1548,7 @@ cmd_config() {
   fi
   ST_PRIMARY="$SUB_PRIMARY"
   save_state
-  build_mihomo_config | apply_config
+  build_engine_config | apply_config
   log "Priority server: ${ST_PRIMARY:-none}"
 }
 
@@ -1567,26 +1705,110 @@ cmd_rules_toggle() {
   log "Rule '$name' -> $state. Apply with: $(basename "$0") rules apply"
 }
 
-# `rules import <path|url>` — replaces the rules file with a validated {"rules": [...]}
-# JSON (keeping a timestamped backup of the previous one). Needed because the seed
-# variables only apply while the rules file does not exist yet.
-cmd_rules_import() {
-  local src="${1:-}" tmp count backup
-  [[ -n "$src" ]] || die "Usage: $(basename "$0") rules import <path|url>"
+# --- rules sources: file, URL, vpncr: string, preset name; JSON or plain text ---
 
-  tmp="$(mktemp)"
+# Preset file for a name like `ru` (bundled next to the libs), or nothing.
+rules_preset_path() {
+  local f="${VPNC_LIB_DIR:-/usr/local/lib/vpnc}/vpnc-rules.$1.json"
+  [[ "$1" =~ ^[a-z0-9_-]+$ && -f "$f" ]] && echo "$f"
+}
+
+# vpncr:<gzip+base64url> -> original text.
+rules_decode_string() {
+  local s="${1#vpncr:}" pad
+  s="$(tr -d '[:space:]' <<<"$s" | tr '_-' '/+')"
+  pad=$(( (4 - ${#s} % 4) % 4 ))
+  while [[ $pad -gt 0 ]]; do s="${s}="; pad=$((pad - 1)); done
+  printf '%s' "$s" | base64 -d 2>/dev/null | gunzip 2>/dev/null \
+    || die "Not a valid vpncr: string"
+}
+
+# rules_fetch SRC — prints the content of a file, URL, vpncr: string or preset name.
+rules_fetch() {
+  local src="$1" preset
   case "$src" in
-    http://*|https://*)
-      curl -fsSL --compressed --max-time 20 "$src" -o "$tmp" || die "Could not download rules: $src"
-      ;;
+    vpncr:*) rules_decode_string "$src" ;;
+    http://*|https://*) curl -fsSL --compressed --max-time 20 "$src" || die "Could not download rules: $src" ;;
     *)
-      [[ -f "$src" ]] || die "File does not exist: $src"
-      cp "$src" "$tmp"
+      if [[ -f "$src" ]]; then cat "$src"
+      elif preset="$(rules_preset_path "$src")"; then cat "$preset"
+      else die "Not a file, URL, vpncr: string or preset name: $src"; fi
       ;;
   esac
+}
 
-  jq -e '.rules and (.rules | type == "array")' "$tmp" >/dev/null 2>&1 \
-    || die "Not valid JSON of the form {\"rules\": [...]}: $src"
+# Plain-text rules -> {"rules": [...]} (stdin -> stdout). One entry per line, # comments;
+# no prefix = direct, "+" = through the VPN. Entry kinds: domain (suffix), IP/CIDR,
+# process:Name, port:N or port:A-B, keyword:word; Clash lines (DOMAIN-SUFFIX,x[,PROXY]) work too.
+# Dies with the line number on a line it cannot read.
+rules_text_to_json() {
+  local rows
+  rows="$(awk '
+    function bad(m) { printf "ERR\t%d\t%s\n", NR, m; exit 1 }
+    {
+      line = $0; sub(/#.*/, "", line); gsub(/^[ \t\r]+|[ \t\r]+$/, "", line)
+      if (line == "") next
+      dest = "direct"
+      if (substr(line, 1, 1) == "+") { dest = "proxy"; line = substr(line, 2); gsub(/^[ \t]+/, "", line) }
+      if (line ~ /^(DOMAIN-SUFFIX|DOMAIN-KEYWORD|DOMAIN|IP-CIDR6?|PROCESS-NAME),/) {
+        n = split(line, p, ","); v = p[2]; t = toupper(p[3])
+        if (t != "" && t != "DIRECT") dest = "proxy"
+        k = p[1]
+        type = (k == "DOMAIN-SUFFIX") ? "domain_suffix" : (k == "DOMAIN-KEYWORD") ? "domain_keyword" : (k == "DOMAIN") ? "domain" : (k == "PROCESS-NAME") ? "process_name" : "ip_cidr"
+      } else if (line ~ /^process:/) { type = "process_name"; v = substr(line, 9) }
+      else if (line ~ /^keyword:/) { type = "domain_keyword"; v = substr(line, 9) }
+      else if (line ~ /^port:/) {
+        v = substr(line, 6)
+        if (v ~ /^[0-9]+$/) type = "port"
+        else if (v ~ /^[0-9]+-[0-9]+$/) { type = "port_range"; sub(/-/, ":", v) }
+        else bad("bad port: " v)
+      } else {
+        if (line ~ /[ \t]/) bad("cannot read: " line)
+        v = line; sub(/^domain:/, "", v); sub(/^\*\./, "", v); sub(/^\./, "", v)
+        if (v ~ /^[0-9.]+(\/[0-9]+)?$/) { type = "ip_cidr"; if (v !~ /\//) v = v "/32" }
+        else if (v ~ /^[0-9a-fA-F:]+\/[0-9]+$/ && v ~ /:/) type = "ip_cidr"
+        else type = "domain_suffix"
+      }
+      if (v == "") bad("empty value")
+      printf "%s\t%s\t%s\n", dest, type, v
+    }' <<<"$(cat)")" || true
+  if grep -q '^ERR' <<<"$rows"; then
+    awk -F'\t' '/^ERR/ { printf "line %s: %s\n", $2, $3 }' <<<"$rows" >&2
+    die "Rules text not read; the current rules were not changed"
+  fi
+  [[ -n "$rows" ]] || die "No rules found in the text"
+  jq -Rn '
+    [inputs | split("\t") | {d: .[0], t: .[1], v: .[2]}] as $e
+    | {rules: [ ("proxy", "direct") as $d | ($e | map(select(.d == $d))) as $x | select(($x | length) > 0)
+        | {name: (if $d == "proxy" then "Text: via VPN" else "Text: direct" end), switch: true,
+           outbound: (if $d == "proxy" then "proxy" else "direct" end)}
+          + ($x | group_by(.t) | map({key: .[0].t, value: (map(if .t == "port" then (.v | tonumber) else .v end) | unique)}) | from_entries) ]}
+  ' <<<"$rows"
+}
+
+# stdin: JSON ({"rules": [...]}) or text rules -> stdout: validated JSON.
+rules_to_json() {
+  local content first
+  content="$(cat)"
+  first="$(tr -d '[:space:]' <<<"$content" | cut -c1)"
+  if [[ "$first" == "{" ]]; then
+    jq -e '.rules and (.rules | type == "array")' <<<"$content" >/dev/null 2>&1 \
+      || die "Not valid JSON of the form {\"rules\": [...]}"
+    printf '%s\n' "$content"
+  else
+    rules_text_to_json <<<"$content"
+  fi
+}
+
+# `rules import <file|url|vpncr:…|preset>` — replaces the rules file with validated rules
+# (JSON, or plain text converted to JSON), keeping a timestamped backup of the previous one.
+cmd_rules_import() {
+  local src="${1:-}" tmp count backup
+  [[ -n "$src" ]] || die "Usage: $(basename "$0") rules import <file|url|vpncr:string|preset>"
+  ensure_cmd jq
+
+  tmp="$(mktemp)"
+  rules_fetch "$src" | rules_to_json > "$tmp" || { rm -f "$tmp"; exit 1; }
   count="$(jq '.rules | length' "$tmp")"
 
   run_root install -d -m 0755 "$CONFIG_DIR"
@@ -1598,7 +1820,22 @@ cmd_rules_import() {
 
   run_root install -m 0644 "$tmp" "$RULES_FILE"
   rm -f "$tmp"
-  log "Imported $count rule groups from $src. Apply with: $(basename "$0") rules apply"
+  log "Imported $count rule group(s) from ${src:0:40}. Apply with: $(basename "$0") rules apply"
+}
+
+# `rules share [file]` — prints a short vpncr: string (gzip + base64url) for a rules file
+# (JSON or text); without an argument, for the current rules. Import it anywhere with
+# `rules import <string>`.
+cmd_rules_share() {
+  local src="${1:-}"
+  if [[ -n "$src" ]]; then
+    [[ -f "$src" ]] || die "File does not exist: $src"
+    cat "$src"
+  else
+    seed_rules_file_if_missing
+    run_root cat "$RULES_FILE"
+  fi | gzip -9c | base64 | tr '+/' '-_' | tr -d '=\n' | sed 's/^/vpncr:/'
+  echo
 }
 
 cmd_rules_apply() {
@@ -1659,8 +1896,11 @@ show_status_summary() {
 # Live view from mihomo's API: servers in the pool and what the groups point at now.
 show_api_summary() {
   local g now
-  api_call GET /providers/proxies/sub >/dev/null 2>&1 || { echo "  mihomo API: unreachable"; return; }
-  echo "  Servers: $(api_call GET /providers/proxies/sub | jq '.proxies | length')"
+  echo "  Engine: $ENGINE"
+  api_call GET /configs >/dev/null 2>&1 || { echo "  $ENGINE API: unreachable"; return; }
+  if [[ "$ENGINE" == "mihomo" ]]; then
+    echo "  Servers: $(api_call GET /providers/proxies/sub | jq '.proxies | length')"
+  fi
   for g in PROXY FAILOVER PRIMARY BACKUP AUTO; do
     now="$(api_call GET "/proxies/${g}" 2>/dev/null | jq -r '.now // empty' 2>/dev/null)" || continue
     [[ -z "$now" ]] || echo "  ${g} -> ${now}"
@@ -1673,14 +1913,14 @@ usage() {
   cat <<HELP_EOF
 Usage: ${cmd} <command>
 
-Engine: mihomo (Clash.Meta). Config: $CONFIG_FILE.
+Engine: $ENGINE (mihomo by default; sing-box is the legacy option in configure --advanced). Config: $CONFIG_FILE.
 
 Commands:
-  configure          Interactive setup: single server (vless:// / ss:// / JSON) or a
-                     subscription (multiple servers). Also asks about the direct-vs-VPN
-                     rules file (skip / a well-known local path / a URL / a file path),
-                     an optional priority server (subscription) and whether to enable
-                     the web dashboard.
+  configure [--advanced]   Setup. Paste one thing — a subscription URL, a server key
+                     (vless:// or ss://) or a JSON config — the type is detected for you;
+                     then the rules (Enter = built-in 'ru' preset, or keep the current).
+                     --advanced (-a) also asks the input type, users (Linux), dashboard,
+                     the priority server, and the engine (mihomo / sing-box legacy).
   reconfigure        Same as configure
   subscribe [url]    With a URL: switch to that subscription (reuses the saved dashboard
                      choice). Without: refresh the saved subscription right now.
@@ -1698,7 +1938,12 @@ Commands:
   refresh            Refresh the subscription now (same as: subscribe)
   menubar [on|off|status]   macOS menu-bar icon: flag of the server in use, red when down
   rules edit         Edit the direct-vs-VPN rules file (\$EDITOR, default nano)
-  rules import <path|url>   Replace the rules file from a {"rules": [...]} JSON
+  rules import <file|url|vpncr:…|preset>   Replace the rules. A file/URL is JSON {"rules": [...]}
+                     or plain text (one entry per line: domain, IP/CIDR, process:Name,
+                     port:N; "+" in front = through the VPN, no prefix = direct, # = comment).
+                     Preset: ru (Russian sites and popular services, direct)
+  rules share [file] Print a short vpncr: string for a rules file (or the current rules);
+                     rules import accepts it
   rules list         Show rule groups and their on/off state
   rules toggle <name> on|off   Flip a rule group without opening the editor
   rules apply        Recompile rules into the mihomo config and re-read it (no restart)
@@ -1721,9 +1966,8 @@ Web dashboard:
   It is local and has no secret. Once enabled: http://<bind>/ui/.
 
 Direct-vs-VPN rules:
-  \$RULES_FILE ($RULES_FILE) starts out empty unless seeded. To seed it from a JSON file,
-  set VPNC_RULES_SEED_PATH=<local path> or VPNC_RULES_SEED_URL=<url> (format:
-  {"rules": [...]}) before the first "rules" command runs.
+  \$RULES_FILE ($RULES_FILE) starts from the built-in 'ru' preset. Replace it with
+  "rules import <file|url|vpncr:…>"; share your own with "rules share <file>".
 
 Subscription:
   mihomo downloads the subscription itself (proxy-providers) every
@@ -1743,7 +1987,7 @@ uninstall_vpn() {
   ensure_runtime_dependencies
   echo "[WARN] This will completely remove mihomo and all its configurations!"
   echo "[WARN] The following will be deleted:"
-  echo "  - $MIHOMO_BIN"
+  echo "  - $MIHOMO_BIN and the sing-box binary and /etc/sing-box (if present)"
   echo "  - /etc/mihomo/"
   echo "  - $(os_service_file)"
   echo "  - /usr/local/bin/vpnc"
@@ -1769,8 +2013,11 @@ uninstall_vpn() {
   os_service_remove
   os_service_reload
 
-  echo "Removing mihomo binary..."
-  run_root rm -f "$MIHOMO_BIN"
+  echo "Removing engines (mihomo, sing-box)..."
+  os_engine_cleanup mihomo
+  os_engine_cleanup sing-box
+  run_root rm -f "$MIHOMO_BIN" "${SINGBOX_BIN:-/usr/local/bin/sing-box}"
+  run_root rm -rf /etc/sing-box
 
   if run_root test -f "$RULES_FILE"; then
     local user_backup
@@ -1783,7 +2030,7 @@ uninstall_vpn() {
       run_root chown "$SUDO_USER" "$user_backup" 2>/dev/null || true
     fi
     echo "Saved your routing rules to $user_backup"
-    echo "  (next 'configure' will offer to reuse it automatically — option 2 in the rules prompt)"
+    echo "  (bring it back later with: vpnc rules import $user_backup)"
   fi
 
   echo "Removing configuration directory..."

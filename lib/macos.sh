@@ -24,6 +24,32 @@ os_default_iface() {
   route -n get default 2>/dev/null | awk '/interface:/ {print $2; exit}'
 }
 
+# Service identity of the engine (mihomo or the legacy sing-box); sing-box keeps the label
+# the old versions of vpnc used, so an old install is found and cleaned up.
+os_engine_vars() {
+  case "$1" in
+    sing-box) LAUNCHD_LABEL="com.makrelbka.vpnc.sing-box"; SERVICE_LOG="/var/log/sing-box.log" ;;
+    *) LAUNCHD_LABEL="com.makrelbka.vpnc.mihomo"; SERVICE_LOG="/var/log/mihomo.log" ;;
+  esac
+  SERVICE_FILE="/Library/LaunchDaemons/${LAUNCHD_LABEL}.plist"
+}
+
+os_engine_installed() {
+  [[ -f "/Library/LaunchDaemons/com.makrelbka.vpnc.$1.plist" ]]
+}
+
+# Unloads and deletes one engine's daemon (and the old sing-box subscription-refresh daemon).
+os_engine_cleanup() {
+  local label="com.makrelbka.vpnc.$1" old="com.makrelbka.vpnc.subscription-refresh"
+  run_root launchctl bootout "system/${label}" 2>/dev/null || true
+  _launchd_wait_unloaded "$label" || true
+  run_root rm -f "/Library/LaunchDaemons/${label}.plist" "/var/log/$1.log"
+  if [[ "$1" == "sing-box" ]]; then
+    run_root launchctl bootout "system/${old}" 2>/dev/null || true
+    run_root rm -f "/Library/LaunchDaemons/${old}.plist"
+  fi
+}
+
 os_service_file() {
   echo "$SERVICE_FILE"
 }
@@ -75,8 +101,10 @@ os_check_cmds() {
 }
 
 write_service_file() {
-  local tmp_plist
+  local tmp_plist args_xml a
   tmp_plist="$(mktemp)"
+  args_xml="    <string>$(engine_bin)</string>"
+  for a in $(engine_run_args); do args_xml="${args_xml}"$'\n'"    <string>${a}</string>"; done
 
   cat > "$tmp_plist" <<PLIST_EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -87,9 +115,7 @@ write_service_file() {
   <string>${LAUNCHD_LABEL}</string>
   <key>ProgramArguments</key>
   <array>
-    <string>${MIHOMO_BIN}</string>
-    <string>-d</string>
-    <string>${CONFIG_DIR}</string>
+${args_xml}
   </array>
   <key>RunAtLoad</key>
   <true/>

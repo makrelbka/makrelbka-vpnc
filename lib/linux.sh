@@ -7,10 +7,37 @@ OS_DEFAULT_CLASH_BIND="192.168.77.2:9090"   # the Wi-Fi hotspot's own address (w
 OS_AUTO_REDIRECT="true"          # mihomo tun auto-redirect is Linux-only (needs nftables)
 OS_TUN_INTERFACE="sbtun"
 
+SERVICE_NAME="mihomo"
 SERVICE_FILE="/etc/systemd/system/mihomo.service"
 GUARD_SERVICE_FILE="/etc/systemd/system/vpnc-guard.service"   # failover guard (lib/guard.sh)
 os_default_iface() {
   ip route show default 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}'
+}
+
+# Service identity of the engine (mihomo or the legacy sing-box; sing-box keeps the unit name
+# old versions of vpnc used, so an old install is found and cleaned up).
+os_engine_vars() {
+  case "$1" in
+    sing-box) SERVICE_NAME="sing-box" ;;
+    *) SERVICE_NAME="mihomo" ;;
+  esac
+  SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
+}
+
+os_engine_installed() {
+  [[ -f "/etc/systemd/system/$1.service" ]]
+}
+
+# Stops and deletes one engine's unit (and the old sing-box subscription timer).
+os_engine_cleanup() {
+  run_root systemctl disable --now "$1" 2>/dev/null || true
+  run_root rm -f "/etc/systemd/system/$1.service"
+  run_root rm -rf "/etc/systemd/system/$1.service.d"
+  if [[ "$1" == "sing-box" ]]; then
+    run_root systemctl disable --now vpnc-subscription.timer 2>/dev/null || true
+    run_root rm -f /etc/systemd/system/vpnc-subscription.timer /etc/systemd/system/vpnc-subscription.service
+  fi
+  run_root systemctl daemon-reload 2>/dev/null || true
 }
 
 os_service_file() {
@@ -95,13 +122,13 @@ write_service_file() {
   tmp_unit="$(mktemp)"
   cat > "$tmp_unit" <<UNIT_EOF
 [Unit]
-Description=mihomo
+Description=${SERVICE_NAME}
 After=network-online.target wlan0-ap.service
 Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=${MIHOMO_BIN} -d ${CONFIG_DIR}
+ExecStart=$(engine_bin) $(engine_run_args)
 ExecStartPost=/usr/local/bin/vpnc _apply-selected-routing
 ExecStopPost=-/usr/local/bin/vpnc _clear-selected-routing
 Restart=always
@@ -124,8 +151,8 @@ write_guard_service_file() {
   cat > "$tmp_unit" <<UNIT_EOF
 [Unit]
 Description=vpnc failover guard
-After=mihomo.service
-Wants=mihomo.service
+After=${SERVICE_NAME}.service
+Wants=${SERVICE_NAME}.service
 
 [Service]
 Type=simple
@@ -149,46 +176,46 @@ os_service_reload() {
 }
 
 os_service_enable() {
-  run_root systemctl enable mihomo
+  run_root systemctl enable "$SERVICE_NAME"
   run_root systemctl enable vpnc-guard 2>/dev/null || true
 }
 
 os_service_disable() {
-  run_root systemctl disable mihomo
+  run_root systemctl disable "$SERVICE_NAME"
   run_root systemctl disable vpnc-guard 2>/dev/null || true
 }
 
 os_service_start() {
-  run_root systemctl start mihomo
+  run_root systemctl start "$SERVICE_NAME"
   run_root systemctl start vpnc-guard 2>/dev/null || warn "Could not start vpnc-guard; priority server will not fail over"
 }
 
 os_service_stop() {
   run_root systemctl stop vpnc-guard 2>/dev/null || true
-  run_root systemctl stop mihomo
+  run_root systemctl stop "$SERVICE_NAME"
 }
 
 os_service_restart() {
-  run_root systemctl restart mihomo
+  run_root systemctl restart "$SERVICE_NAME"
   run_root systemctl restart vpnc-guard 2>/dev/null || warn "Could not restart vpnc-guard"
 }
 
 os_service_is_active() {
-  run_root systemctl is-active --quiet mihomo
+  run_root systemctl is-active --quiet "$SERVICE_NAME"
 }
 
 os_service_status() {
-  run_root systemctl status mihomo --no-pager
+  run_root systemctl status "$SERVICE_NAME" --no-pager
 }
 
 os_service_logs() {
-  run_root journalctl -u mihomo -f
+  run_root journalctl -u "$SERVICE_NAME" -f
 }
 
 os_service_remove() {
   run_root systemctl stop vpnc-guard 2>/dev/null || true
   run_root rm -f "$SERVICE_FILE" "$GUARD_SERVICE_FILE"
-  run_root rm -rf /etc/systemd/system/mihomo.service.d
+  run_root rm -rf "/etc/systemd/system/${SERVICE_NAME}.service.d"
 }
 
 delete_ip_rule_pref() {

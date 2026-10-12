@@ -24,10 +24,9 @@ LIB_INSTALL_DIR="/usr/local/lib/vpnc"
 
 VPNC_REF="${VPNC_REF:-main}"
 VPNC_RAW_BASE="${VPNC_RAW_BASE:-https://raw.githubusercontent.com/makrelbka/makrelbka-vpnc/${VPNC_REF}}"
-VPNC_FILES=(lib/common.sh lib/linux.sh lib/macos.sh bin/vpnc)
-# Optional: default routing rules seed. Missing/failed download is not fatal —
-# install_manager() just skips seeding a default and rules start out empty.
-VPNC_OPTIONAL_FILES=(vpnc-rules.local.json menubar/VpncBar.swift)
+VPNC_FILES=(lib/common.sh lib/guard.sh lib/singbox.sh lib/linux.sh lib/macos.sh lib/vpnc-rules.ru.json bin/vpnc)
+# Optional: the macOS menu-bar icon source; a failed download only skips the icon.
+VPNC_OPTIONAL_FILES=(menubar/VpncBar.swift)
 
 SRC_DIR=""
 TMP_SRC=""
@@ -70,7 +69,7 @@ stage_sources() {
   done
   for f in "${VPNC_OPTIONAL_FILES[@]}"; do
     curl -fsSL "${VPNC_RAW_BASE}/${f}" -o "$TMP_SRC/$f" 2>/dev/null \
-      || { log "Optional file $f not available, skipping default rules seed"; rm -f "$TMP_SRC/$f"; }
+      || { log "Optional file $f not available, skipping"; rm -f "$TMP_SRC/$f"; }
   done
   SRC_DIR="$TMP_SRC"
 }
@@ -147,17 +146,15 @@ install_manager() {
 
   run_root install -d -m 0755 /usr/local/bin "$LIB_INSTALL_DIR"
 
-  for f in common.sh guard.sh linux.sh macos.sh; do
+  for f in common.sh guard.sh singbox.sh linux.sh macos.sh; do
     run_root install -m 0644 "$SRC_DIR/lib/$f" "$LIB_INSTALL_DIR/$f"
   done
 
   run_root install -m 0755 "$SRC_DIR/bin/vpnc" "$MANAGER_PATH"
   run_root ln -sf "$MANAGER_PATH" "$LEGACY_MANAGER_PATH"
 
-  if [[ -f "$SRC_DIR/vpnc-rules.local.json" ]]; then
-    run_root install -m 0644 "$SRC_DIR/vpnc-rules.local.json" "$LIB_INSTALL_DIR/vpnc-rules.default.json"
-    log "Installed default routing rules seed to $LIB_INSTALL_DIR/vpnc-rules.default.json"
-  fi
+  run_root install -m 0644 "$SRC_DIR/lib/vpnc-rules.ru.json" "$LIB_INSTALL_DIR/vpnc-rules.ru.json"
+  run_root rm -f "$LIB_INSTALL_DIR/vpnc-rules.default.json"
 
   # macOS menu-bar icon: built here when the Command Line Tools (swiftc) are present.
   if [[ "$(uname -s)" == "Darwin" && -f "$SRC_DIR/menubar/VpncBar.swift" ]]; then
@@ -192,7 +189,10 @@ bootstrap() {
 
   ensure_sudo
   os_ensure_deps
-  install_mihomo
+  # sing-box is the legacy engine: when this install already runs it, mihomo is not downloaded.
+  if [[ "$(jq -r '.engine // ""' /etc/mihomo/control.json 2>/dev/null)" != "sing-box" ]]; then
+    install_mihomo
+  fi
   install_manager
 
   log "Bootstrap completed"
