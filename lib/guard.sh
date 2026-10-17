@@ -19,7 +19,7 @@ GUARD_RETRY_TIMEOUT="${VPNC_GUARD_RETRY_TIMEOUT:-8000}"  # ms per attempt
 GUARD_RETRY_PAUSE="${VPNC_GUARD_RETRY_PAUSE:-3}"  # seconds between attempts
 GUARD_CONFIRM_MAX="${VPNC_GUARD_CONFIRM_MAX:-3}"  # "server answers, requests still stall" rounds before switching anyway
 
-GUARD_PREV='{}'; GUARD_BAD=0; GUARD_CONFIRMED=0; GUARD_SINCE=0; GUARD_OK=0; GUARD_LAST_PROBE=0
+GUARD_PREV='{}'; GUARD_GONE=0; GUARD_BAD=0; GUARD_CONFIRMED=0; GUARD_SINCE=0; GUARD_OK=0; GUARD_LAST_PROBE=0
 
 guard_now() { date +%s; }
 guard_sleep() { sleep "$1"; }
@@ -68,10 +68,17 @@ guard_step() {
   [[ -n "$cur" ]] || return 0
   prim="$(primary_name)"
   if [[ -z "$prim" ]]; then
-    # The priority server is gone from the subscription: PRIMARY is an empty (REJECT-only) group.
-    if [[ "$cur" == "PRIMARY" ]]; then guard_select FAILOVER BACKUP; log "guard: priority server not in the subscription -> BACKUP"; fi
+    # An empty PRIMARY is "gone from the subscription" only when the provider has servers and
+    # this lasts: right after a restart the provider is still empty, and that is not "gone".
+    if [[ "$(api_call GET /providers/proxies/sub 2>/dev/null | jq -r '.proxies | length' 2>/dev/null || echo 0)" -gt 0 ]]; then
+      GUARD_GONE=$((GUARD_GONE + 1))
+    else
+      GUARD_GONE=0
+    fi
+    if [[ "$cur" == "PRIMARY" ]] && (( GUARD_GONE >= 2 )); then guard_select FAILOVER BACKUP; log "guard: priority server not in the subscription -> BACKUP"; fi
     return 0
   fi
+  GUARD_GONE=0
   [[ "$(api_call GET /proxies/PRIMARY | jq -r '.now // empty')" == "$prim" ]] || guard_select PRIMARY "$prim"
 
   leaf="$(active_chain)"; leaf="${leaf##* → }"

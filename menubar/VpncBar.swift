@@ -62,8 +62,26 @@ func apiSend(_ method: String, _ path: String, _ body: [String: Any], timeout: T
 
 func shq(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
 
-/// Runs `vpnc <args>` as root through the macOS administrator prompt; (success, output).
+/// `sudo -n` works for the manager only when install.sh put the rule in /etc/sudoers.d/vpnc.
+func runVpncSudo(_ args: [String]) -> (Bool, String)? {
+    let vpnc = "/usr/local/bin/vpnc"
+    func sudo(_ a: [String]) -> (Int32, String)? {
+        let p = Process(); let pipe = Pipe()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/sudo"); p.arguments = ["-n"] + a
+        p.standardOutput = pipe; p.standardError = pipe; p.standardInput = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit()
+        return (p.terminationStatus, String(data: data, encoding: .utf8) ?? "")
+    }
+    guard let probe = sudo(["-l", vpnc]), probe.0 == 0 else { return nil }
+    guard let r = sudo([vpnc] + args) else { return nil }
+    return (r.0 == 0, r.1.trimmingCharacters(in: .whitespacesAndNewlines))
+}
+
+/// Runs `vpnc <args>` as root: silently through sudo when the rule exists, otherwise through the
+/// macOS administrator prompt; (success, output).
 func runVpncAdmin(_ args: [String]) -> (Bool, String) {
+    if let r = runVpncSudo(args) { return r }
     let cmd = "/usr/local/bin/vpnc " + args.map(shq).joined(separator: " ")
     let esc = cmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
     var err: NSDictionary?
@@ -253,7 +271,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add("Вставить из буфера обмена", #selector(rulesFromClipboard), to: rules)
         add("Из файла…", #selector(rulesFromFile), to: rules)
         add("Встроенный набор ru (русское напрямую)", #selector(rulesPreset), to: rules)
-        if loadControl().ui { add("Открыть панель", #selector(openPanel)) }
+        let ui = loadControl().ui
+        let iface = sub("Интерфейс: \(ui ? "значок и веб-панель" : "только значок")")
+        add("Только значок", #selector(pickUI), to: iface, obj: "menubar", on: !ui)
+        add("Значок и веб-панель", #selector(pickUI), to: iface, obj: "both", on: ui)
+        add("Только веб-панель (значок исчезнет)", #selector(pickUI), to: iface, obj: "web")
+        add("Смена перезапускает VPN на пару секунд", nil, to: iface)
+        if ui { add("Открыть панель", #selector(openPanel)) }
         if s.up { add("Выключить VPN", #selector(vpnOff)) }
         menu.addItem(.separator())
         add("Выход", #selector(quit))
@@ -290,6 +314,18 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func setPriority(_ i: NSMenuItem) {
         guard let name = i.representedObject as? String else { return }
         DispatchQueue.global().async { let r = runVpncAdmin(["config", name]); self.report(r.0, "приоритетный сервер", r.1) }
+    }
+    /// menubar/both/web: the panel flag lives in the root config (`vpnc _ui`); "web" then removes the icon itself.
+    @objc func pickUI(_ i: NSMenuItem) {
+        guard let mode = i.representedObject as? String else { return }
+        DispatchQueue.global().async {
+            let r = runVpncAdmin(["_ui", mode])
+            self.report(r.0, "интерфейс", r.1)
+            if r.0 && mode == "web" {
+                let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/local/bin/vpnc"); p.arguments = ["menubar", "off"]
+                try? p.run()
+            }
+        }
     }
     @objc func vpnOn() { DispatchQueue.global().async { let r = runVpncAdmin(["start"]); self.report(r.0, "включение VPN", r.1) } }
     @objc func vpnOff() { DispatchQueue.global().async { let r = runVpncAdmin(["stop"]); self.report(r.0, "выключение VPN", r.1) } }

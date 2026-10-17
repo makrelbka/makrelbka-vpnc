@@ -674,6 +674,66 @@ select_dashboard_enabled() {
   esac
 }
 
+is_macos() { [[ "$(uname -s)" == "Darwin" ]]; }
+
+# Home of the user who ran the command, also under sudo.
+login_home() {
+  local home=""
+  if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+    home="$(eval echo "~${SUDO_USER}" 2>/dev/null)"
+  fi
+  [[ -n "$home" ]] || home="${HOME:-/root}"
+  echo "$home"
+}
+
+# The icon is "on" when its LaunchAgent file exists and launchd has it loaded.
+menubar_is_on() {
+  [[ -f "$(login_home)/Library/LaunchAgents/com.makrelbka.vpnc.menubar.plist" ]] || return 1
+  # Under sudo launchd's user domain is not ours: the file is the best we can see there.
+  [[ "${EUID}" -eq 0 ]] || launchctl print "gui/$(id -u)/com.makrelbka.vpnc.menubar" >/dev/null 2>&1
+}
+
+# macOS wizard step: what controls the VPN. Sets ST_DASH (web panel) and WANT_MENUBAR (icon);
+# Enter keeps what is set now (1 on a fresh install).
+select_interface() {
+  local def=1 choice
+  if [[ "$ST_DASH" == "true" ]]; then def=2; menubar_is_on && def=3; fi
+  echo >&2
+  echo "What do you want to control the VPN with?" >&2
+  echo "  1) menubar        icon in the menu bar: on/off, servers, mode, rules" >&2
+  echo "  2) web            web panel in the browser" >&2
+  echo "  3) menubar + web  both" >&2
+  read -r -p "Choose [1-3] (default: ${def}): " choice
+  case "$choice" in 1|2|3) ;; *) choice="$def" ;; esac
+  case "$choice" in
+    1) ST_DASH="false"; WANT_MENUBAR="true" ;;
+    2) ST_DASH="true";  WANT_MENUBAR="false" ;;
+    3) ST_DASH="true";  WANT_MENUBAR="true" ;;
+  esac
+}
+
+# Advanced wizard: macOS asks select_interface instead of the plain dashboard question.
+ask_dashboard_advanced() {
+  is_macos || ST_DASH="$(select_dashboard_enabled)"
+  [[ "$ST_DASH" == "true" ]] && ST_BIND="$(select_clash_api_bind)"
+  return 0
+}
+
+# Turns the icon on/off as the choice says; it belongs to the user's session, so under sudo it
+# runs as the login user. Never fails the wizard.
+apply_menubar_choice() {
+  is_macos && [[ -n "${WANT_MENUBAR:-}" ]] || return 0
+  local act="off"
+  [[ "$WANT_MENUBAR" == "true" ]] && act="on"
+  if [[ "${EUID}" -ne 0 ]]; then
+    ( cmd_menubar "$act" ) || warn "Menu-bar icon not changed (build it: sudo bash ./install.sh --no-configure; needs swiftc)"
+  elif [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+    sudo -u "$SUDO_USER" /usr/local/bin/vpnc menubar "$act" || warn "Menu-bar icon not changed (run as your user: vpnc menubar $act)"
+  else
+    warn "Menu-bar icon not changed (run as your user: vpnc menubar $act)"
+  fi
+}
+
 select_clash_api_bind() {
   local input
   echo >&2
@@ -987,8 +1047,14 @@ compile_direct_domains() {
 
 # build_mihomo_config — prints the config JSON from ST_* (state globals) and CTL_*.
 build_mihomo_config() {
-  local rules direct auto_route
+  local rules direct auto_route sub_host=""
   rules="$(compile_mihomo_rules)"
+  # The subscription is downloaded by mihomo itself through the same rules. With a priority server
+  # PRIMARY starts as REJECT (no members until the download finishes), so without this rule the
+  # download is rejected (EOF) and the servers never load: a dead end after every restart.
+  if [[ "$ST_MODE" == "subscription" && -n "$ST_URL" ]]; then
+    sub_host="${ST_URL#*://}"; sub_host="${sub_host%%[/:?]*}"
+  fi
   direct="$(compile_direct_domains)"
   auto_route=false
   [[ "$ST_SCOPE" == "all" ]] && auto_route=true
@@ -998,7 +1064,7 @@ build_mihomo_config() {
     --arg mode "$ST_MODE" --arg url "$ST_URL" --arg primary "$ST_PRIMARY" \
     --argjson proxy "$ST_PROXY" --argjson rules "$rules" --argjson direct "$direct" \
     --argjson auto_route "$auto_route" --argjson auto_redirect "${OS_AUTO_REDIRECT:-false}" \
-    --arg tun_name "${OS_TUN_INTERFACE:-}" --argjson dashboard "$ST_DASH" \
+    --arg tun_name "${OS_TUN_INTERFACE:-}" --argjson dashboard "$ST_DASH" --arg sub_host "$sub_host" \
     --arg ctl_bind "$CTL_BIND" --arg ctl_secret "$CTL_SECRET" --arg ui_dir "$CLASH_UI_DIR" \
     --arg probe "$PROBE_URL" --arg exclude "$SUB_EXCLUDE" --argjson refresh "$SUBSCRIPTION_REFRESH_SEC" '
     def esc: gsub("(?<c>[.^$|?*+()\\[\\]{}\\\\])"; "\\" + .c);
@@ -1045,7 +1111,7 @@ build_mihomo_config() {
                 sniff: {HTTP: {ports: [80, "8080-8880"]}, TLS: {ports: [443, 8443]}, QUIC: {ports: [443, 8443]}},
                 "skip-domain": ["Mijia Cloud", "+.push.apple.com"]},
       "proxy-groups": groups,
-      rules: ($rules + ["MATCH,PROXY"])
+      rules: ((if $sub_host != "" then ["DOMAIN," + $sub_host + ",DIRECT"] else [] end) + $rules + ["MATCH,PROXY"])
     }
     + (if $mode == "subscription" then
         {"proxy-providers": {sub: {type: "http", url: $url, path: "./providers/sub.yaml", interval: $refresh,
@@ -1176,11 +1242,14 @@ configure_vpn() {
   ST_ENGINE="$ENGINE"
   # The web panel is the only place for clicking servers/modes until the native console exists,
   # so the simple wizard turns it on (loopback address); --advanced asks.
-  [[ "$advanced" == "1" ]] || ST_DASH="true"
+  # On macOS the menu-bar icon is the interface, so the panel stays off unless chosen (`_ui`).
+  [[ "$advanced" == "1" ]] || is_macos || ST_DASH="true"
+  WANT_MENUBAR=""
+  # macOS: simple and advanced wizards both ask what controls the VPN (menubar / web / both).
+  if is_macos; then select_interface; fi
   if [[ "$input_type" == "subscription" ]]; then
     if [[ "$advanced" == "1" ]]; then
-      ST_DASH="$(select_dashboard_enabled)"
-      [[ "$ST_DASH" == "true" ]] && ST_BIND="$(select_clash_api_bind)"
+      ask_dashboard_advanced
     fi
     if [[ "$ST_URL" != "$sub_url" ]]; then ST_PRIMARY=""; fi
     if [[ "$ENGINE" == "mihomo" ]]; then
@@ -1197,8 +1266,7 @@ configure_vpn() {
       ST_SCOPE="$(select_user_scope)"
       ST_UIDS='[]'
       [[ "$ST_SCOPE" == "selected" ]] && ST_UIDS="$(read_selected_user_uids)"
-      ST_DASH="$(select_dashboard_enabled)"
-      [[ "$ST_DASH" == "true" ]] && ST_BIND="$(select_clash_api_bind)"
+      ask_dashboard_advanced
     fi
     ST_MODE="single"; ST_URL=""; ST_PRIMARY=""
     ST_SBOUT="$outbound"
@@ -1228,6 +1296,7 @@ configure_vpn() {
   os_service_reload
   os_service_enable >/dev/null
   build_engine_config | apply_config restart
+  apply_menubar_choice
   report_result
 }
 
@@ -1261,11 +1330,43 @@ What next:
   $c rules import <file|url|vpncr:…>   change what bypasses the VPN; $c rules list
   $c speed           download speed;  $c status;  $c help  (all commands)
 NEXT_EOF
+  if is_macos; then
+    cat >&2 <<NEXT_MAC_EOF
+  $c menubar on|off  macOS menu-bar icon: VPN on/off, servers, mode, rules, interface (menubar / web / both)
+NEXT_MAC_EOF
+  fi
+}
+
+# Waits (up to ~40 s) until traffic really lands on a server: the priority one when set, any real
+# server otherwise. Right after a restart the groups are empty (mihomo shows COMPATIBLE) until the
+# subscription is downloaded, so an IP check before that tells nothing. Sets ACTIVE_CHAIN.
+wait_active_server() {
+  local i chain="" leaf=""
+  ACTIVE_CHAIN=""
+  [[ "$ENGINE" == "mihomo" ]] || return 0
+  for i in $(seq 1 40); do
+    chain="$(active_chain 2>/dev/null || true)"; leaf="${chain##* → }"
+    if [[ -n "$ST_PRIMARY" ]]; then
+      [[ "$leaf" == "$ST_PRIMARY" ]] && break
+    else
+      case "$leaf" in ""|PROXY|COMPATIBLE|REJECT|DIRECT|AUTO|FAILOVER|PRIMARY|BACKUP) ;; *) break ;; esac
+    fi
+    sleep 1
+  done
+  ACTIVE_CHAIN="$chain"
 }
 
 report_result() {
   local current_ip
   os_service_is_active || die "$ENGINE failed to start. Run: $(basename "$0") logs"
+  log "Waiting for the server (subscription download, priority pick)..."
+  wait_active_server
+  if [[ -n "$ACTIVE_CHAIN" ]]; then
+    log "Traffic goes: ${ACTIVE_CHAIN}"
+    if [[ -n "$ST_PRIMARY" && "${ACTIVE_CHAIN##* → }" != "$ST_PRIMARY" ]]; then
+      warn "Priority server '${ST_PRIMARY}' is not active yet; the guard moves to it by itself (check: $(basename "$0") servers)"
+    fi
+  fi
   log "Waiting for the tunnel..."
   current_ip="$(wait_tunnel_ip)"
   if [[ "$ST_MODE" == "subscription" ]]; then
@@ -1281,8 +1382,17 @@ report_result() {
   fi
   if [[ "$ST_DASH" == "true" ]]; then
     echo "[INFO] Dashboard: http://${ST_BIND}/ui/ (reachable only from ${ST_BIND%%:*})"
+  elif is_macos; then
+    echo "[INFO] Web panel is off (add it: menu-bar icon > Interface, or $(basename "$0") reconfigure)"
   else
     echo "[INFO] Dashboard is disabled. Enable it via: $(basename "$0") reconfigure"
+  fi
+  if is_macos; then
+    if menubar_is_on; then
+      echo "[INFO] Menu-bar icon: on (the flag in the menu bar: VPN on/off, servers, mode, rules, interface)"
+    else
+      echo "[INFO] Menu-bar icon: off (turn on: $(basename "$0") menubar on)"
+    fi
   fi
   if [[ -n "$current_ip" && "$current_ip" != "${BASE_IP:-}" ]]; then
     echo "[INFO] Your public IP through the VPN: $current_ip (before: ${BASE_IP:-unknown})"
@@ -1384,9 +1494,13 @@ subscribe_vpn() {
   if run_root test -f "$STATE_FILE"; then
     [[ "$ST_URL" == "$url" ]] || ST_PRIMARY=""
   else
-    dashboard_enabled="$(select_dashboard_enabled)"
-    ST_DASH="$dashboard_enabled"
-    [[ "$dashboard_enabled" == "true" ]] && ST_BIND="$(select_clash_api_bind)"
+    WANT_MENUBAR=""
+    if is_macos; then
+      select_interface
+    else
+      ST_DASH="$(select_dashboard_enabled)"
+    fi
+    [[ "$ST_DASH" == "true" ]] && ST_BIND="$(select_clash_api_bind)"
   fi
   ST_MODE="subscription"; ST_SCOPE="all"; ST_UIDS='[]'; ST_URL="$url"; ST_PROXY="null"
 
@@ -1398,7 +1512,23 @@ subscribe_vpn() {
   os_service_reload
   os_service_enable >/dev/null
   build_engine_config | apply_config
+  apply_menubar_choice
   report_result
+}
+
+# `vpnc _ui menubar|web|both` — internal, called by the menu-bar icon (no public command).
+# The panel is part of the generated config and of the controller address, so a change restarts
+# the service; it only runs when the user picks it, never from the failover guard.
+cmd_ui_internal() {
+  local want="${1:-}"
+  case "$want" in menubar) want=false ;; web|both) want=true ;; *) die "Usage: _ui menubar|web|both" ;; esac
+  load_state
+  run_root test -f "$STATE_FILE" || die "Configure the VPN first: $(basename "$0") configure"
+  if [[ "$ST_DASH" == "$want" ]]; then log "Interface already set"; return 0; fi
+  ST_DASH="$want"
+  save_state
+  build_engine_config | apply_config restart
+  log "Web panel: $want"
 }
 
 # `vpnc primary [name|number|off]` — show / set / clear the priority server (advanced).
@@ -1692,8 +1822,19 @@ cmd_menubar() {
 </dict>
 </plist>
 PLIST_EOF
+      # bootout is asynchronous: bootstrapping right away fails with "Input/output error" while the
+      # old icon is still unloading, so wait for it and retry a few times.
       launchctl bootout "${domain}/${MENUBAR_LABEL}" 2>/dev/null || true
-      launchctl bootstrap "$domain" "$plist" || die "Could not start the icon (launchctl bootstrap failed)"
+      local i started=0
+      for i in 1 2 3 4 5 6 7 8 9 10; do
+        launchctl print "${domain}/${MENUBAR_LABEL}" >/dev/null 2>&1 || break
+        sleep 0.5
+      done
+      for i in 1 2 3 4 5; do
+        if launchctl bootstrap "$domain" "$plist" 2>/dev/null; then started=1; break; fi
+        sleep 1
+      done
+      [[ "$started" == "1" ]] || die "Could not start the icon (launchctl bootstrap failed; try: $(basename "$0") menubar off && $(basename "$0") menubar on)"
       log "Menu-bar icon is on (starts at login)"
       ;;
     off)
@@ -1949,6 +2090,9 @@ show_status_summary() {
   else
     echo "  Dashboard: disabled (enable via: $(basename "$0") reconfigure)"
   fi
+  if is_macos; then
+    if menubar_is_on; then echo "  Menu-bar icon: on"; else echo "  Menu-bar icon: off ($(basename "$0") menubar on)"; fi
+  fi
 }
 
 # Live view from mihomo's API: servers in the pool and what the groups point at now.
@@ -1994,7 +2138,8 @@ Commands:
   speed [foreign|ru] Download speed through the VPN and directly (Russian address)
   dashboard          Show / open the web panel address
   refresh            Refresh the subscription now (same as: subscribe)
-  menubar [on|off|status]   macOS menu-bar icon: flag of the server in use, red when down
+  menubar [on|off|status]   macOS menu-bar icon: flag of the server in use, red when down;
+                     in its menu: VPN on/off, servers, priority, mode, rules, interface
   rules edit         Edit the direct-vs-VPN rules file (\$EDITOR, default nano)
   rules import <file|url|vpncr:…|preset>   Replace the rules. A file/URL is JSON {"rules": [...]}
                      or plain text (one entry per line: domain, IP/CIDR, process:Name,
@@ -2016,6 +2161,11 @@ Commands:
   show-config        Print $CONFIG_FILE
   show-state         Print $STATE_FILE
   help               Show this help
+
+Interface (macOS):
+  configure / subscribe ask what controls the VPN: 1) menubar icon, 2) web panel, 3) both.
+  Change it later from the icon's menu ("Interface") or by "${cmd} reconfigure"; the icon
+  alone: "${cmd} menubar on|off". Switching the web panel restarts the VPN for a few seconds.
 
 Web dashboard:
   metacubexd (server list, ping, manual pick) is off by default and only turns on if you

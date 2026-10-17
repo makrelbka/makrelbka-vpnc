@@ -171,6 +171,42 @@ install_manager() {
   log "Installed manager commands: $MANAGER_PATH and $LEGACY_MANAGER_PATH (libs in $LIB_INSTALL_DIR)"
 }
 
+# macOS: lets the installing user run the root-owned manager without a password, so the CLI and
+# the menu-bar icon stop asking for it on every action. Only /usr/local/bin/vpnc is covered.
+install_sudoers() {
+  [[ "$(uname -s)" == "Darwin" ]] || return 0
+  local user="${SUDO_USER:-$(id -un)}" tmp
+  if [[ "$user" == "root" ]]; then
+    log "Skipped the passwordless sudo rule (no login user: run the installer as your user)"
+    return 0
+  fi
+  tmp="$(mktemp)"
+  printf '# vpnc: passwordless manager for the user who installed it\n%s ALL=(root) NOPASSWD: %s\n' \
+    "$user" "$MANAGER_PATH" >"$tmp"
+  if run_root /usr/sbin/visudo -cf "$tmp" >/dev/null; then
+    run_root install -m 0440 -o root -g wheel "$tmp" /etc/sudoers.d/vpnc
+    log "Passwordless sudo for ${user}: ${MANAGER_PATH} (remove: sudo rm /etc/sudoers.d/vpnc)"
+  else
+    log "Skipped the passwordless sudo rule (visudo rejected it)"
+  fi
+  rm -f "$tmp"
+}
+
+# macOS: a reinstall restarts the icon on the new binary, but only if it was running; whether the
+# icon exists at all (menubar / web / both) is chosen in `vpnc configure`, and a removed icon stays off.
+enable_menubar() {
+  [[ "$(uname -s)" == "Darwin" && -x "$LIB_INSTALL_DIR/VpncBar" ]] || return 0
+  local user="${SUDO_USER:-$(id -un)}" home
+  [[ "$user" != "root" ]] || return 0
+  home="$(eval echo "~${user}")"
+  [[ -f "${home}/Library/LaunchAgents/com.makrelbka.vpnc.menubar.plist" ]] || return 0
+  if [[ "$(id -u)" -eq 0 ]]; then
+    sudo -u "$user" "$MANAGER_PATH" menubar on || log "Could not restart the menu-bar icon (run: vpnc menubar on)"
+  else
+    "$MANAGER_PATH" menubar on || log "Could not restart the menu-bar icon (run: vpnc menubar on)"
+  fi
+}
+
 bootstrap() {
   local no_configure="0"
   if [[ "${1:-}" == "--no-configure" ]]; then
@@ -194,6 +230,8 @@ bootstrap() {
     install_mihomo
   fi
   install_manager
+  install_sudoers
+  enable_menubar
 
   log "Bootstrap completed"
   echo

@@ -12,6 +12,19 @@ while [[ -L "$SELF" ]]; do
 done
 SELF_DIR="$(cd "$(dirname "$SELF")" && pwd)"
 
+# macOS: with the sudoers rule from install.sh (/etc/sudoers.d/vpnc) the commands that need root
+# re-run themselves through `sudo -n` once, so nothing below (launchctl, files) asks for a password.
+# Without the rule nothing changes: run_root falls back to a plain sudo prompt.
+if [[ "$(uname -s)" == "Darwin" && "$EUID" -ne 0 && -z "${VPNC_NO_REEXEC:-}" && "$SELF" == "/usr/local/bin/vpnc" ]]; then
+  case "${1:-}:${2:-}" in
+    start:*|stop:*|restart:*|enable:*|disable:*|status:*|logs:*|config:*|primary:*|refresh:*|subscribe:*|show-config:*|show-state:*|_ui:*|rules:import|rules:toggle|rules:apply)
+      if sudo -n -l "$SELF" >/dev/null 2>&1; then
+        exec sudo -n "$SELF" "$@"
+      fi
+      ;;
+  esac
+fi
+
 # Running from a checkout (bin/ next to lib/) or from the installed location.
 if [[ -f "$SELF_DIR/../lib/common.sh" ]]; then
   VPNC_LIB_DIR="$SELF_DIR/../lib"
@@ -66,6 +79,9 @@ main() {
       ;;
     primary)
       cmd_primary "${2:-}"
+      ;;
+    _ui)
+      cmd_ui_internal "${2:-}"
       ;;
     config)
       cmd_config "${2:-}"
