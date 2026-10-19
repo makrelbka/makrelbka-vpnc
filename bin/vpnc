@@ -61,7 +61,8 @@ main() {
         list) cmd_rules_list ;;
         toggle) cmd_rules_toggle "${3:-}" "${4:-}" ;;
         apply) cmd_rules_apply ;;
-        *) die "Usage: $(basename "$0") rules {edit|import|share|list|toggle|apply}" ;;
+        protect) cmd_rules_protect ;;
+        *) die "Usage: $(basename "$0") rules {edit|import|share|list|toggle|apply|protect}" ;;
       esac
       ;;
     primary)

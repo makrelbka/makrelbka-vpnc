@@ -1,6 +1,27 @@
 {
   "rules": [
     {
+      "name": "Claude / Anthropic (VPN only)",
+      "switch": true,
+      "outbound": "vpn",
+      "domain_suffix": [
+        "anthropic.com",
+        "claude.ai",
+        "claude.com"
+      ]
+    },
+    {
+      "name": "Codex / OpenAI (VPN only)",
+      "switch": true,
+      "outbound": "vpn",
+      "domain_suffix": [
+        "openai.com",
+        "chatgpt.com",
+        "oaistatic.com",
+        "oaiusercontent.com"
+      ]
+    },
+    {
       "name": "VK / Mail.ru / OK / MAX",
       "switch": true,
       "outbound": "direct",

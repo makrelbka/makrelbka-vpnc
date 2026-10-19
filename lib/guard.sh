@@ -10,9 +10,9 @@
 GUARD_INTERVAL="${VPNC_GUARD_INTERVAL:-5}"        # seconds between samples
 GUARD_STALL_COUNT="${VPNC_GUARD_STALL_COUNT:-4}"  # stalled connections that count as "network is down"
 GUARD_BAD_SAMPLES="${VPNC_GUARD_BAD_SAMPLES:-3}"  # consecutive bad samples before switching
-GUARD_HOLD_SEC="${VPNC_GUARD_HOLD_SEC:-300}"      # minimum time on the backup before returning
+GUARD_HOLD_SEC="${VPNC_GUARD_HOLD_SEC:-60}"      # minimum time on the backup before returning
 GUARD_RETURN_OK="${VPNC_GUARD_RETURN_OK:-3}"      # good probes in a row needed to return
-GUARD_PROBE_EVERY="${VPNC_GUARD_PROBE_EVERY:-30}" # seconds between return probes
+GUARD_PROBE_EVERY="${VPNC_GUARD_PROBE_EVERY:-15}" # seconds between return probes
 
 GUARD_RETRIES="${VPNC_GUARD_RETRIES:-4}"          # attempts to reach the priority server before giving up on it
 GUARD_RETRY_TIMEOUT="${VPNC_GUARD_RETRY_TIMEOUT:-8000}"  # ms per attempt

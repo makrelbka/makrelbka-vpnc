@@ -944,7 +944,9 @@ sb_outbound_to_mihomo() {
 }
 
 # JSON array of mihomo rule strings from the rules file (same groups as before: switch,
-# `or`, outbound direct/else). "direct" -> DIRECT, anything else -> PROXY.
+# `or`, outbound direct/proxy/vpn). "vpn" is the fail-closed group: unlike the
+# regular PROXY selector it never contains DIRECT, for services that must never
+# expose the physical IP when the tunnel is down.
 compile_mihomo_rules() {
   seed_rules_file_if_missing
   run_root jq -c '
@@ -955,7 +957,9 @@ compile_mihomo_rules() {
     def term($k; $v): (if $k == "ip_cidr" and ($v | contains(":")) then "IP-CIDR6" else rtype[$k] end) + "," + $v;
     def line($k; $v; $t): term($k; $v) + "," + $t + (if $k == "ip_cidr" then ",no-resolve" else "" end);
     [ .rules[] | select(.switch == true) | . as $r
-      | (if $r.outbound == "direct" then "DIRECT" else "PROXY" end) as $t
+      | (if $r.outbound == "direct" then "DIRECT"
+         elif $r.outbound == "vpn" then "VPN"
+         else "PROXY" end) as $t
       | [ rtype | keys_unsorted[] | select(($r[.] // []) | length > 0) ] as $ks
       | if ($ks | length) == 0 then empty
         elif ($ks | length) == 1 or $r["or"] != false then
@@ -1017,10 +1021,13 @@ build_mihomo_config() {
                 url: $probe, interval: 300, tolerance: 50, timeout: 8000, lazy: true},
                {name: "FAILOVER", type: "select", proxies: ["PRIMARY", "BACKUP"]}]
             else [] end)
-         + [{name: "PROXY", type: "select", use: ["sub"],
+         + [{name: "VPN", type: "select",
+             proxies: (if $primary != "" then ["FAILOVER", "AUTO"] else ["AUTO"] end)},
+            {name: "PROXY", type: "select", use: ["sub"],
              proxies: ((if $primary != "" then ["FAILOVER", "AUTO"] else ["AUTO"] end) + ["DIRECT"])}])
       else
-        [{name: "PROXY", type: "select", proxies: ["SERVER", "DIRECT"]}]
+        [{name: "VPN", type: "select", proxies: ["SERVER"]},
+         {name: "PROXY", type: "select", proxies: ["SERVER", "DIRECT"]}]
       end;
     {
       mode: "rule", "log-level": "info", "allow-lan": false, ipv6: false, "unified-delay": true,
@@ -1902,6 +1909,37 @@ cmd_rules_apply() {
   log "Rules applied"
 }
 
+# Add the strict Claude/Anthropic route without replacing a user's other rules.
+# It has to be the first group: Mihomo uses the first matching rule.
+cmd_rules_protect() {
+  local tmp backup rule
+  ensure_cmd jq
+  seed_rules_file_if_missing
+
+  rule='{"name":"Claude / Anthropic (VPN only)","switch":true,"outbound":"vpn","domain_suffix":["anthropic.com","claude.ai","claude.com"]}'
+  if run_root jq -e --argjson rule "$rule" '
+       .rules | any(.name == $rule.name) as $found
+       | if $found then any(.[]; . == $rule) else false end
+     ' "$RULES_FILE" >/dev/null; then
+    rebuild_and_apply
+    log "Claude / Anthropic VPN-only rule is already enabled"
+    return
+  fi
+
+  if run_root jq -e --argjson rule "$rule" '.rules | any(.name == $rule.name)' "$RULES_FILE" >/dev/null; then
+    die "A rule named 'Claude / Anthropic (VPN only)' already exists but differs; inspect it with: $(basename "$0") rules edit"
+  fi
+
+  tmp="$(mktemp)"
+  run_root jq --argjson rule "$rule" '.rules = [$rule] + .rules' "$RULES_FILE" > "$tmp"
+  backup="${RULES_FILE}.backup-$(date +%Y%m%d-%H%M%S)"
+  run_root cp "$RULES_FILE" "$backup"
+  run_root install -m 0644 "$tmp" "$RULES_FILE"
+  rm -f "$tmp"
+  rebuild_and_apply
+  log "Enabled VPN-only routing for Claude / Anthropic (backup: $backup)"
+}
+
 detect_public_ip() {
   local current_ip
   current_ip=""
@@ -2005,6 +2043,7 @@ Commands:
   rules list         Show rule groups and their on/off state
   rules toggle <name> on|off   Flip a rule group without opening the editor
   rules apply        Recompile rules into the mihomo config and re-read it (no restart)
+  rules protect      Force Claude / Anthropic through the VPN with no direct fallback
   status             Show service status
   start              Start VPN service
   stop               Stop VPN service
