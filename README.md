@@ -18,7 +18,7 @@ Interactive installer and manager for [mihomo](https://github.com/MetaCubeX/miho
 - asks whether to enable the optional web dashboard (Clash-compatible UI) and, if so, its bind address;
 - converts input into `/etc/mihomo/config.yaml`;
 - supports full-tunnel mode or selected-users mode via TUN + route rules (single-server mode only; subscriptions are always full-tunnel);
-- supports a separate direct-vs-VPN rules file (`vpnc rules ...`, starts empty, optionally seedable from a local/remote JSON file) for bypassing specific domains/IPs/processes/ports;
+- supports a separate direct-vs-VPN rules file (`vpnc rules ...`, seeded with the bundled `ru` preset by default, or a local/remote JSON file) for bypassing specific domains/IPs/processes/ports;
 - creates/updates `systemd` service `mihomo.service` (launchd on macOS) and stops the old sing-box service and refresh timer if present;
 - enables service autostart and restarts it.
 
@@ -114,7 +114,7 @@ The installer also normalizes `PATH` for regular users and includes common `sbin
 vpnc configure [--advanced]
 vpnc reconfigure
 vpnc subscribe [url]
-vpnc rules {edit|import|share|list|toggle|apply}
+vpnc rules {edit|import|share|list|toggle|apply|protect}
 vpnc status
 vpnc start
 vpnc stop
@@ -147,6 +147,10 @@ port:22
 
 `vpnc rules import <file|url|vpncr:…|ru>` loads them; `vpnc rules share [file]` prints a short
 `vpncr:` string (gzip + base64url) to pass the same rules on.
+
+## Windows (PowerShell, early)
+
+`bin/vpnc.ps1` (+ `bin/vpnc.cmd`) is the Windows version: `configure` (subscription URL / `vless://` / `ss://`), `on`/`off`, `status`, `ip`, `servers`, `use`, `primary`, `mode`, `rules {import|list|share|apply}` (file, URL, `vpncr:` string or the `ru` preset), `uninstall`. Engine: mihomo only (downloaded on first use). By default it runs a local proxy on `127.0.0.1:7890`; `--tun` adds a TUN adapter (admin + `wintun.dll`). Data: `%USERPROFILE%\.vpnc`. Not yet: tray menu, service, installer.
 
 ## Subscription mode
 
@@ -226,13 +230,15 @@ selection, and (in subscription mode) the `auto` (fastest) group — no extra to
 ## Direct-vs-VPN rules
 
 A separate rules file controls which domains/processes/ports/IPs bypass the VPN
-(`outbound: "direct"`), independent of whether you're on `configure` or `subscribe` mode:
+(`outbound: "direct"`) or must use it without a direct fallback (`outbound: "vpn"`),
+independent of whether you're on `configure` or `subscribe` mode:
 
 ```bash
 vpnc rules edit             # opens $EDITOR (default: nano) on the rules JSON
 vpnc rules list              # show rule groups and on/off state
 vpnc rules toggle <name> on|off   # flip a group without opening the editor
 vpnc rules apply             # recompile into the mihomo rules and re-read the config (no restart)
+vpnc rules protect           # force Claude / Anthropic through VPN; no direct fallback
 ```
 
 Each rule group looks like:
@@ -247,15 +253,21 @@ Each rule group looks like:
 }
 ```
 
+`outbound: "vpn"` is intended for privacy-sensitive services such as Claude:
+it routes through a dedicated group with no `DIRECT` member. If the VPN is unavailable,
+the request fails instead of exposing the normal ISP address. The bundled `ru` preset puts
+`anthropic.com`, `claude.ai`, and `claude.com` in that group before every direct rule.
+For an existing installation, run `vpnc rules protect`: it prepends this rule, saves a backup
+of the current rules, and reloads mihomo without replacing your other groups.
+
 Supported condition fields: `domain`, `domain_suffix`, `domain_keyword`, `domain_regex`,
 `ip_cidr`, `port`, `port_range`, `process_name`, `package_name`. `switch: false` disables a
 group without deleting it. `or: true` combines multiple condition fields in the same group
 with OR logic (separate mihomo rules); `or: false` combines them with AND (`AND,(…)`). `domain_keyword`
 and `domain_regex` work in routing but not in the system-DNS list for direct domains.
 
-The rules file ships **empty** — there is no built-in default rule set, so nothing bypasses
-the VPN until you add rule groups yourself. You can build it up interactively with
-`vpnc rules edit`/`rules toggle`, or seed it in one shot from a JSON file
+The `vpnc` command seeds a new rules file with the bundled `ru` preset. You can edit it,
+disable groups with `vpnc rules toggle`, replace it with your own rules, or seed it in one shot from a JSON file
 (`{"rules": [...]}`, same shape as the rule group example above) by setting one of these env
 vars before the first `rules` command runs on the box:
 

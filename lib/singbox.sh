@@ -78,14 +78,15 @@ build_outbounds_from_subscription() {
   SUBSCRIPTION_PROXIES_JSON="$(printf '%s\n' "${items[@]}" | jq -s .)"
 }
 
-# Rules file -> sing-box route rules (the file is already in sing-box terms). Anything not
-# "direct" goes to PROXY.
+# Rules file -> sing-box route rules. "vpn" uses a selector without a direct member.
 compile_singbox_rules() {
   seed_rules_file_if_missing
   run_root jq -c '
     def cond_keys: ["domain","domain_suffix","domain_keyword","domain_regex","ip_cidr","port","port_range","process_name","package_name","network","protocol"];
     [ .rules[] | select(.switch == true) | . as $r
-      | (if $r.outbound == "direct" then "direct" else "PROXY" end) as $t
+      | (if $r.outbound == "direct" then "direct"
+         elif $r.outbound == "vpn" then "VPN"
+         else "PROXY" end) as $t
       | (cond_keys | map(select($r[.] != null and ($r[.] | length) > 0))) as $keys
       | select(($keys | length) > 0)
       | if ($keys | length) == 1 then { ($keys[0]): $r[$keys[0]], outbound: $t }
@@ -117,13 +118,15 @@ build_singbox_config() {
   if [[ "$ST_MODE" == "subscription" ]]; then
     build_outbounds_from_subscription "$(singbox_subscription_text)"
     outbounds="$(jq -cn --argjson proxies "$SUBSCRIPTION_PROXIES_JSON" --argjson tags "$SUBSCRIPTION_TAGS_JSON" --arg probe "$PROBE_URL" '
-      [{type: "selector", tag: "PROXY", outbounds: (["AUTO"] + $tags + ["direct"]), default: "AUTO"},
+      [{type: "selector", tag: "VPN", outbounds: ["AUTO"], default: "AUTO"},
+       {type: "selector", tag: "PROXY", outbounds: (["AUTO"] + $tags + ["direct"]), default: "AUTO"},
        {type: "urltest", tag: "AUTO", outbounds: $tags, url: $probe, interval: "3m", tolerance: 50}]
       + $proxies + [{type: "direct", tag: "direct"}]')"
   else
     [[ -n "$ST_SBOUT" && "$ST_SBOUT" != "null" ]] || die "No saved server for sing-box: run configure again"
     outbounds="$(jq -cn --argjson ob "$ST_SBOUT" '
-      [{type: "selector", tag: "PROXY", outbounds: ["SERVER", "direct"], default: "SERVER"},
+      [{type: "selector", tag: "VPN", outbounds: ["SERVER"], default: "SERVER"},
+       {type: "selector", tag: "PROXY", outbounds: ["SERVER", "direct"], default: "SERVER"},
        ($ob | .tag = "SERVER"), {type: "direct", tag: "direct"}]')"
   fi
 
