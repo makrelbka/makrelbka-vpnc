@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# clip2ssh (macOS): sends the image from the clipboard to a remote host over scp and puts the
+# remote file path into the clipboard, so it can be pasted into Claude Code running over ssh.
+#
+# Usage:  clip2ssh [host]        host = an ssh name from ~/.ssh/config (or CLIP2SSH_HOST)
+# Env:    CLIP2SSH_HOST, CLIP2SSH_DIR (remote directory, default /tmp)
+set -Eeuo pipefail
+
+host="${1:-${CLIP2SSH_HOST:-}}"
+dir="${CLIP2SSH_DIR:-/tmp}"
+[[ -n "$host" ]] || { echo "usage: clip2ssh <host>   (or set CLIP2SSH_HOST)" >&2; exit 2; }
+
+notify() { # TITLE TEXT — a banner, because the hotkey runs without a terminal
+  osascript -e "display notification \"$2\" with title \"$1\"" >/dev/null 2>&1 || true
+  echo "$1: $2" >&2
+}
+
+work="$(mktemp -d "${TMPDIR:-/tmp}/clip2ssh.XXXXXX")"   # same call on macOS (BSD) and Linux (GNU)
+tmp="$work/clip.png"
+trap 'rm -rf "$work"' EXIT
+
+# pngpaste (brew install pngpaste) is the short way; the osascript branch needs nothing installed.
+if command -v pngpaste >/dev/null 2>&1; then
+  pngpaste "$tmp" 2>/dev/null || { notify "clip2ssh" "no image in the clipboard"; exit 1; }
+else
+  osascript -e 'set d to (the clipboard as «class PNGf»)' \
+            -e "set f to open for access POSIX file \"$tmp\" with write permission" \
+            -e 'set eof f to 0' -e 'write d to f' -e 'close access f' >/dev/null 2>&1 \
+    || { notify "clip2ssh" "no image in the clipboard"; exit 1; }
+fi
+[[ -s "$tmp" ]] || { notify "clip2ssh" "empty image"; exit 1; }
+
+name="clip-$(date +%Y%m%d-%H%M%S).png"
+remote="${dir%/}/$name"
+scp -q -o BatchMode=yes "$tmp" "${host}:${remote}" || { notify "clip2ssh" "scp to $host failed"; exit 1; }
+
+printf '%s' "$remote" | pbcopy
+notify "clip2ssh" "uploaded; path in the clipboard: $remote"
+echo "$remote"
