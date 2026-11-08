@@ -114,6 +114,9 @@ main() {
     refresh)
       subscribe_vpn ""
       ;;
+    update)
+      cmd_update
+      ;;
     menubar)
       cmd_menubar "${2:-status}"
       ;;

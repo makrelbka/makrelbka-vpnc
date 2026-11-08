@@ -121,6 +121,12 @@ install_mihomo() {
   log "Detected platform: ${OS_NAME_RELEASE}-${arch}"
 
   version="${MIHOMO_VERSION:-1.19.31}"
+  # `vpnc update` reinstalls only the manager when the core is already the pinned version.
+  if [[ -n "${VPNC_UPDATE:-}" && "$version" != "latest" ]] \
+     && /usr/local/bin/mihomo -v 2>/dev/null | grep -q "v${version}"; then
+    log "mihomo v${version} is already installed, skipping the download"
+    return 0
+  fi
   if [[ "$version" == "latest" ]]; then
     tag="$(curl -fsSL https://api.github.com/repos/MetaCubeX/mihomo/releases/latest | jq -r '.tag_name')" \
       || die "Could not query the GitHub API (rate limit?). Set MIHOMO_VERSION to a fixed version instead."

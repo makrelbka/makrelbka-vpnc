@@ -19,6 +19,12 @@ GUARD_RETRY_TIMEOUT="${VPNC_GUARD_RETRY_TIMEOUT:-8000}"  # ms per attempt
 GUARD_RETRY_PAUSE="${VPNC_GUARD_RETRY_PAUSE:-3}"  # seconds between attempts
 GUARD_CONFIRM_MAX="${VPNC_GUARD_CONFIRM_MAX:-3}"  # "server answers, requests still stall" rounds before switching anyway
 
+# A dead server never shows up in /connections (the dial times out before a connection exists), so
+# stalled-connection counting alone cannot see it. While nothing receives data, probe the server itself.
+GUARD_DEAD_EVERY="${VPNC_GUARD_DEAD_EVERY:-20}"   # seconds between probes of the active priority server
+GUARD_DEAD_COUNT="${VPNC_GUARD_DEAD_COUNT:-3}"    # failed probes in a row before the retry round
+
+GUARD_DEAD=0; GUARD_LAST_DEAD=0
 GUARD_PREV='{}'; GUARD_GONE=0; GUARD_BAD=0; GUARD_CONFIRMED=0; GUARD_SINCE=0; GUARD_OK=0; GUARD_LAST_PROBE=0
 
 guard_now() { date +%s; }
@@ -58,6 +64,24 @@ guard_select() { # GROUP NAME
   api_call PUT "/proxies/$(uri_encode "$1")" "$(jq -cn --arg n "$2" '{name: $n}')" >/dev/null
 }
 
+# guard_to_backup NAME NOW — move FAILOVER to BACKUP and start the hold time.
+guard_to_backup() {
+  # Re-measure the backup group once so it picks its best server before traffic lands on it.
+  api_call GET "/group/BACKUP/delay?url=$(uri_encode "$PROBE_URL")&timeout=5000" >/dev/null 2>&1 || true
+  guard_select FAILOVER BACKUP
+  GUARD_SINCE="$2"; GUARD_OK=0; GUARD_BAD=0; GUARD_DEAD=0; GUARD_PREV='{}'
+  log "guard: no replies through '$1' -> BACKUP"
+}
+
+# guard_dead_probe NAME HEALTHY NOW — counts failed direct probes of the active priority server.
+# Data arriving through it proves it alive, so then no probe is sent (a flaky server gets no extra load).
+guard_dead_probe() {
+  if (( $2 > 0 )); then GUARD_DEAD=0; return 0; fi
+  (( $3 - GUARD_LAST_DEAD >= GUARD_DEAD_EVERY )) || return 0
+  GUARD_LAST_DEAD="$3"
+  if guard_probe "$1" 5000; then GUARD_DEAD=0; else GUARD_DEAD=$((GUARD_DEAD + 1)); fi
+}
+
 # guard_step — one iteration; all state is in the GUARD_* globals so it can be tested.
 guard_step() {
   local prim cur leaf sample stalled healthy t
@@ -90,6 +114,14 @@ guard_step() {
 
   t="$(guard_now)"
   if [[ "$cur" == "PRIMARY" ]]; then
+    guard_dead_probe "$prim" "$healthy" "$t"
+    if (( GUARD_BAD < GUARD_BAD_SAMPLES && GUARD_DEAD >= GUARD_DEAD_COUNT )); then
+      # No connection data to judge by, only failed probes: one retry round decides.
+      if guard_try_primary "$prim"; then GUARD_DEAD=0; log "guard: '$prim' answers after failed probes -> staying"; return 0; fi
+      log "guard: probes and $GUARD_RETRIES attempts to reach '$prim' failed"
+      guard_to_backup "$prim" "$t"
+      return 0
+    fi
     (( GUARD_BAD >= GUARD_BAD_SAMPLES )) || return 0
     if guard_try_primary "$prim"; then
       # The server itself answers, so the trouble may be elsewhere (one site, DNS): stay,
@@ -104,11 +136,7 @@ guard_step() {
       log "guard: $GUARD_RETRIES attempts to reach '$prim' failed"
     fi
     GUARD_CONFIRMED=0
-    # Re-measure the backup group once so it picks its best server before traffic lands on it.
-    api_call GET "/group/BACKUP/delay?url=$(uri_encode "$PROBE_URL")&timeout=5000" >/dev/null 2>&1 || true
-    guard_select FAILOVER BACKUP
-    GUARD_SINCE="$t"; GUARD_OK=0; GUARD_BAD=0; GUARD_PREV='{}'
-    log "guard: no replies through '$prim' ($stalled stalled connections) -> BACKUP"
+    guard_to_backup "$prim" "$t"
     return 0
   fi
 

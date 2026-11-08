@@ -1390,13 +1390,13 @@ report_result() {
   if [[ "$ST_DASH" == "true" ]]; then
     echo "[INFO] Dashboard: http://${ST_BIND}/ui/ (reachable only from ${ST_BIND%%:*})"
   elif is_macos; then
-    echo "[INFO] Web panel is off (add it: menu-bar icon > Interface, or $(basename "$0") reconfigure)"
+    echo "[INFO] Web panel is off (add it: $(basename "$0") configure --advanced)"
   else
     echo "[INFO] Dashboard is disabled. Enable it via: $(basename "$0") reconfigure"
   fi
   if is_macos; then
     if menubar_is_on; then
-      echo "[INFO] Menu-bar icon: on (the flag in the menu bar: VPN on/off, servers, mode, rules, interface)"
+      echo "[INFO] Menu-bar icon: on (the flag in the menu bar: server, ping, IP, speed; VPN off/restart; web panel)"
     else
       echo "[INFO] Menu-bar icon: off (turn on: $(basename "$0") menubar on)"
     fi
@@ -1806,6 +1806,29 @@ cmd_speed() {
 # `vpnc menubar on|off|status` — the status icon in the macOS menu bar (a user LaunchAgent,
 # so no sudo and nothing here touches the VPN service).
 MENUBAR_LABEL="com.makrelbka.vpnc.menubar"
+# vpnc update — re-installs the manager from the latest `main` (or $VPNC_REF) with the installer,
+# keeping the configuration, then restarts the failover guard and the menu-bar icon on the new code.
+cmd_update() {
+  local ref="${VPNC_REF:-main}" base inst
+  base="${VPNC_RAW_BASE:-https://raw.githubusercontent.com/makrelbka/makrelbka-vpnc/${ref}}"
+  ensure_cmd curl
+  inst="$(mktemp)"
+  log "Downloading the installer (${ref})"
+  if ! curl -fsSL "${base}/install.sh" -o "$inst" || ! bash -n "$inst"; then
+    rm -f "$inst"; die "Could not fetch a valid installer from ${base}/install.sh"
+  fi
+  # VPNC_UPDATE: the installer skips the mihomo download when the installed core already matches.
+  VPNC_UPDATE=1 VPNC_REF="$ref" VPNC_RAW_BASE="$base" bash "$inst" --no-configure || { rm -f "$inst"; die "Update failed; the previous version is still installed"; }
+  rm -f "$inst"
+  # The guard is a long-running process of the old code: restart it so the fix takes effect.
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    run_root launchctl kickstart -k "system/com.makrelbka.vpnc.guard" 2>/dev/null || warn "Could not restart the guard (vpnc restart)"
+  else
+    run_root systemctl restart vpnc-guard 2>/dev/null || warn "Could not restart the guard (vpnc restart)"
+  fi
+  log "Updated. Config and subscription are untouched; check: vpnc status"
+}
+
 cmd_menubar() {
   local action="${1:-status}" bin plist domain
   [[ "$(uname -s)" == "Darwin" ]] || die "The menu-bar icon is macOS only"
@@ -2176,8 +2199,9 @@ Commands:
   speed [foreign|ru] Download speed through the VPN and directly (Russian address)
   dashboard          Show / open the web panel address
   refresh            Refresh the subscription now (same as: subscribe)
+  update             Update vpnc to the latest version from main (config is kept)
   menubar [on|off|status]   macOS menu-bar icon: flag of the server in use, red when down;
-                     in its menu: VPN on/off, servers, priority, mode, rules, interface
+                     in its menu: server + ping, IP, speed; VPN off/on, restart, open the web panel
   rules edit         Edit the direct-vs-VPN rules file (\$EDITOR, default nano)
   rules import <file|url|vpncr:…|preset>   Replace the rules. A file/URL is JSON {"rules": [...]}
                      or plain text (one entry per line: domain, IP/CIDR, process:Name,
@@ -2203,7 +2227,7 @@ Commands:
 
 Interface (macOS):
   configure / subscribe ask what controls the VPN: 1) menubar icon, 2) web panel, 3) both.
-  Change it later from the icon's menu ("Interface") or by "${cmd} reconfigure"; the icon
+  Change it later by "${cmd} configure --advanced"; the icon
   alone: "${cmd} menubar on|off". Switching the web panel restarts the VPN for a few seconds.
 
 Web dashboard:
