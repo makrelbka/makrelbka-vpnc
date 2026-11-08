@@ -21,8 +21,10 @@ GUARD_CONFIRM_MAX="${VPNC_GUARD_CONFIRM_MAX:-3}"  # "server answers, requests st
 
 # A dead server never shows up in /connections (the dial times out before a connection exists), so
 # stalled-connection counting alone cannot see it. While nothing receives data, probe the server itself.
-GUARD_DEAD_EVERY="${VPNC_GUARD_DEAD_EVERY:-20}"   # seconds between probes of the active priority server
-GUARD_DEAD_COUNT="${VPNC_GUARD_DEAD_COUNT:-3}"    # failed probes in a row before the retry round
+GUARD_DEAD_EVERY="${VPNC_GUARD_DEAD_EVERY:-10}"   # seconds between probes of the active priority server
+GUARD_DEAD_COUNT="${VPNC_GUARD_DEAD_COUNT:-2}"    # failed probes in a row before the retry round
+GUARD_DEAD_RETRIES="${VPNC_GUARD_DEAD_RETRIES:-2}"        # short retry round after those probes
+GUARD_DEAD_TIMEOUT="${VPNC_GUARD_DEAD_TIMEOUT:-5000}"     # ms per attempt in that round
 
 GUARD_DEAD=0; GUARD_LAST_DEAD=0
 GUARD_PREV='{}'; GUARD_GONE=0; GUARD_BAD=0; GUARD_CONFIRMED=0; GUARD_SINCE=0; GUARD_OK=0; GUARD_LAST_PROBE=0
@@ -49,13 +51,13 @@ guard_probe() {
   (( d > 0 ))
 }
 
-# guard_try_primary NAME — before giving up on the priority server, try to reach it for real:
-# up to GUARD_RETRIES attempts with a long timeout each. One answer is enough to stay.
+# guard_try_primary NAME [RETRIES] [TIMEOUT_MS] — before giving up on the priority server, try to
+# reach it for real: up to RETRIES attempts with a long timeout each. One answer is enough to stay.
 guard_try_primary() {
-  local i
-  for i in $(seq 1 "$GUARD_RETRIES"); do
-    guard_probe "$1" "$GUARD_RETRY_TIMEOUT" && return 0
-    (( i < GUARD_RETRIES )) && guard_sleep "$GUARD_RETRY_PAUSE"
+  local i n="${2:-$GUARD_RETRIES}" t="${3:-$GUARD_RETRY_TIMEOUT}"
+  for i in $(seq 1 "$n"); do
+    guard_probe "$1" "$t" && return 0
+    (( i < n )) && guard_sleep "$GUARD_RETRY_PAUSE"
   done
   return 1
 }
@@ -116,9 +118,9 @@ guard_step() {
   if [[ "$cur" == "PRIMARY" ]]; then
     guard_dead_probe "$prim" "$healthy" "$t"
     if (( GUARD_BAD < GUARD_BAD_SAMPLES && GUARD_DEAD >= GUARD_DEAD_COUNT )); then
-      # No connection data to judge by, only failed probes: one retry round decides.
-      if guard_try_primary "$prim"; then GUARD_DEAD=0; log "guard: '$prim' answers after failed probes -> staying"; return 0; fi
-      log "guard: probes and $GUARD_RETRIES attempts to reach '$prim' failed"
+      # No connection data to judge by, only failed probes: one short retry round decides.
+      if guard_try_primary "$prim" "$GUARD_DEAD_RETRIES" "$GUARD_DEAD_TIMEOUT"; then GUARD_DEAD=0; log "guard: '$prim' answers after failed probes -> staying"; return 0; fi
+      log "guard: probes and $GUARD_DEAD_RETRIES attempts to reach '$prim' failed"
       guard_to_backup "$prim" "$t"
       return 0
     fi
