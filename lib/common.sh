@@ -1547,7 +1547,7 @@ cmd_ui_internal() {
 # The guard (lib/guard.sh) does the rest: stays on it, drops to the backup group when real
 # requests stop getting answers, returns after a hold time and a few good probes.
 cmd_primary() {
-  local arg="${1:-}" names n=0 name target=""
+  local arg="${1:-}" names delays target=""
   require_mihomo "primary"
   ensure_cmd jq curl
   load_state
@@ -1557,10 +1557,8 @@ cmd_primary() {
   if [[ -z "$arg" ]]; then
     names="$(server_names)"
     echo "Priority server: ${ST_PRIMARY:-(none)}"
-    while IFS= read -r name; do
-      n=$((n + 1))
-      printf '  %2d) %s%s\n' "$n" "$name" "$([[ "$name" == "$ST_PRIMARY" ]] && echo '  <- priority')"
-    done < <(jq -r '.[]' <<<"$names")
+    delays="$(server_delays)"
+    server_ping_rows "$names" "$delays" "$ST_PRIMARY" false
     echo "Set: $(basename "$0") primary <name|number>   Clear: $(basename "$0") primary off"
     return
   fi
@@ -1602,8 +1600,8 @@ server_names() {
 
 # resolve_server NAME|NUMBER -> server name (dies when there is no such server).
 resolve_server() {
-  local arg="$1" names target
-  names="$(server_names)"
+  local arg="$1" names="${2:-}" target
+  [[ -n "$names" ]] || names="$(server_names)"
   if [[ "$arg" =~ ^[0-9]+$ ]]; then
     target="$(jq -r --argjson i "$arg" '.[$i - 1] // empty' <<<"$names")"
     [[ -n "$target" ]] || die "No server number $arg (list: $(basename "$0") servers)"
@@ -1652,12 +1650,27 @@ cmd_servers() {
   echo "(* active, P priority, . none; delays are from the last health check — fresh: $(basename "$0") ping)"
 }
 
+server_delays() {
+  api_call GET "/group/AUTO/delay?url=$(uri_encode "$PROBE_URL")&timeout=5000" 2>/dev/null || echo '{}'
+}
+
+server_ping_rows() {
+  jq -r --argjson names "$1" --arg primary "$3" --argjson sorted "$4" '
+    . as $d | $names | to_entries
+    | map({id: (.key + 1), name: .value, ms: ($d[.value] // 0)})
+    | if $sorted then sort_by([(.ms <= 0), .ms]) else . end
+    | .[] | "\(.id))\t\(if .ms > 0 then "\(.ms) ms" else "timeout" end)\t\(.name)\(if .name == $primary then "  <- priority" else "" end)"
+  ' <<<"$2" | column -t -s "$(printf '\t')"
+}
+
 cmd_ping() {
-  local arg="${1:-}" name out names delay
+  local arg="${1:-}" name out names delay number
   require_mihomo "ping"
   api_call GET /configs >/dev/null 2>&1 || die "mihomo API is unreachable; is the service running? ($(basename "$0") status)"
-  if [[ -n "$arg" ]]; then
-    name="$(resolve_server "$arg")"
+  names="$(server_names)"
+  if [[ -n "$arg" || "$names" == '["SERVER"]' ]]; then
+    name="$(resolve_server "${arg:-SERVER}" "$names")"
+    number="$(jq -r --arg name "$name" 'index($name) + 1' <<<"$names")"
     # Provider nodes are not top-level proxies: they are probed through the provider.
     if [[ "$name" == "SERVER" ]]; then
       out="$(api_call GET "/proxies/SERVER/delay?url=$(uri_encode "$PROBE_URL")&timeout=5000" 2>/dev/null || true)"
@@ -1666,21 +1679,14 @@ cmd_ping() {
     fi
     delay="$(jq -r '.delay // 0' <<<"${out:-null}" 2>/dev/null || echo 0)"
     if (( delay > 0 )); then
-      echo "${delay} ms  $name"
+      echo "$number) ${delay} ms  $name"
     else
-      echo "timeout  $name"; return 1
+      echo "$number) timeout  $name"; [[ -z "$arg" ]]; return
     fi
     return
   fi
-  names="$(server_names)"
-  if api_call GET /proxies/AUTO >/dev/null 2>&1; then
-    out="$(api_call GET "/group/AUTO/delay?url=$(uri_encode "$PROBE_URL")&timeout=5000" 2>/dev/null || echo '{}')"
-  else
-    out='{}'
-  fi
-  jq -r --argjson names "$names" '
-    . as $d | [$names[] | {n: ., ms: ($d[.] // 0)}] | sort_by(if .ms > 0 then .ms else 999999 end)
-    | .[] | (if .ms > 0 then "\(.ms) ms" else "timeout" end) + "\t" + .n' <<<"$out" | column -t -s "$(printf '\t')"
+  out="$(server_delays)"
+  server_ping_rows "$names" "$out" "" true
 }
 
 cmd_use() {
