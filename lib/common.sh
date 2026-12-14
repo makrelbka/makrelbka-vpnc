@@ -686,18 +686,23 @@ login_home() {
   echo "$home"
 }
 
-# The icon is "on" when its LaunchAgent file exists and launchd has it loaded.
-menubar_is_on() {
-  [[ -f "$(login_home)/Library/LaunchAgents/com.makrelbka.vpnc.menubar.plist" ]] || return 1
-  # Under sudo launchd's user domain is not ours: the file is the best we can see there.
-  [[ "${EUID}" -eq 0 ]] || launchctl print "gui/$(id -u)/com.makrelbka.vpnc.menubar" >/dev/null 2>&1
+MENUBAR_LABEL="com.makrelbka.vpnc.menubar"
+
+menubar_plist() { echo "$1/Library/LaunchAgents/${MENUBAR_LABEL}.plist"; }
+# Outside launchd's login scan; moving the file here keeps the user's icon preference.
+menubar_saved_plist() { echo "$1/Library/Application Support/vpnc/${MENUBAR_LABEL}.plist"; }
+
+menubar_is_configured() {
+  local home
+  home="$(login_home)"
+  [[ -f "$(menubar_plist "$home")" || -f "$(menubar_saved_plist "$home")" ]]
 }
 
 # macOS wizard step: what controls the VPN. Sets ST_DASH (web panel) and WANT_MENUBAR (icon);
 # Enter keeps what is set now (1 on a fresh install).
 select_interface() {
   local def=1 choice
-  if [[ "$ST_DASH" == "true" ]]; then def=2; menubar_is_on && def=3; fi
+  if [[ "$ST_DASH" == "true" ]]; then def=2; menubar_is_configured && def=3; fi
   echo >&2
   echo "What do you want to control the VPN with?" >&2
   echo "  1) menubar        icon in the menu bar: on/off, servers, mode, rules" >&2
@@ -1395,7 +1400,7 @@ report_result() {
     echo "[INFO] Dashboard is disabled. Enable it via: $(basename "$0") reconfigure"
   fi
   if is_macos; then
-    if menubar_is_on; then
+    if menubar_is_running; then
       echo "[INFO] Menu-bar icon: on (the flag in the menu bar: server, ping, IP, speed; VPN off/restart; web panel)"
     else
       echo "[INFO] Menu-bar icon: off (turn on: $(basename "$0") menubar on)"
@@ -1803,9 +1808,6 @@ cmd_speed() {
   return "$rc"
 }
 
-# `vpnc menubar on|off|status` — the status icon in the macOS menu bar (a user LaunchAgent,
-# so no sudo and nothing here touches the VPN service).
-MENUBAR_LABEL="com.makrelbka.vpnc.menubar"
 # vpnc update — re-installs the manager from the latest `main` (or $VPNC_REF) with the installer,
 # keeping the configuration, then restarts the failover guard and the menu-bar icon on the new code.
 cmd_update() {
@@ -1829,18 +1831,21 @@ cmd_update() {
   log "Updated. Config and subscription are untouched; check: vpnc status"
 }
 
+# User LaunchAgent; these actions never modify the VPN service.
 cmd_menubar() {
-  local action="${1:-status}" bin plist domain
-  [[ "$(uname -s)" == "Darwin" ]] || die "The menu-bar icon is macOS only"
+  local action="${1:-status}" bin plist saved domain target
+  is_macos || die "The menu-bar icon is macOS only"
   [[ "${EUID}" -ne 0 ]] || die "Run without sudo: the icon belongs to your user session"
   bin="${VPNC_LIB_DIR:-/usr/local/lib/vpnc}/VpncBar"
-  plist="${HOME}/Library/LaunchAgents/${MENUBAR_LABEL}.plist"
-  domain="gui/$(id -u)"
+  plist="$(menubar_plist "$HOME")"
+  saved="$(menubar_saved_plist "$HOME")"
+  domain="gui/${EUID}"
+  target="${domain}/${MENUBAR_LABEL}"
   case "$action" in
     on)
       [[ -x "$bin" ]] || die "Icon binary not found: $bin (install with: sudo bash ./install.sh --no-configure; needs swiftc from Xcode Command Line Tools)"
-      mkdir -p "$(dirname "$plist")"
-      cat > "$plist" <<PLIST_EOF
+      mkdir -p "$(dirname "$plist")" || return 1
+      cat > "$plist" <<PLIST_EOF || return 1
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -1852,28 +1857,33 @@ cmd_menubar() {
 </dict>
 </plist>
 PLIST_EOF
-      # bootout is asynchronous: bootstrapping right away fails with "Input/output error" while the
-      # old icon is still unloading, so wait for it and retry a few times.
-      launchctl bootout "${domain}/${MENUBAR_LABEL}" 2>/dev/null || true
-      local i started=0
-      for i in 1 2 3 4 5 6 7 8 9 10; do
-        launchctl print "${domain}/${MENUBAR_LABEL}" >/dev/null 2>&1 || break
-        sleep 0.5
-      done
-      for i in 1 2 3 4 5; do
-        if launchctl bootstrap "$domain" "$plist" 2>/dev/null; then started=1; break; fi
-        sleep 1
-      done
-      [[ "$started" == "1" ]] || die "Could not start the icon (launchctl bootstrap failed; try: $(basename "$0") menubar off && $(basename "$0") menubar on)"
+      rm -f "$saved" || return 1
+      _launchd_bootout "$target" || return 1
+      launchctl bootstrap "$domain" "$plist" || return 1
       log "Menu-bar icon is on (starts at login)"
       ;;
     off)
-      launchctl bootout "${domain}/${MENUBAR_LABEL}" 2>/dev/null || true
-      rm -f "$plist"
+      rm -f "$plist" "$saved" || return 1
+      _launchd_bootout "$target" || return 1
       log "Menu-bar icon is off"
       ;;
+    suspend)
+      if [[ -f "$plist" ]]; then
+        mkdir -p "$(dirname "$saved")" && mv -f "$plist" "$saved" || return 1
+      fi
+      _launchd_bootout "$target"
+      ;;
+    resume)
+      if [[ -f "$saved" ]]; then
+        mkdir -p "$(dirname "$plist")" && mv -f "$saved" "$plist" || return 1
+      fi
+      [[ -f "$plist" ]] || return 0
+      launchctl print "$target" >/dev/null 2>&1 && return 0
+      launchctl print "$domain" >/dev/null 2>&1 || return 0
+      launchctl bootstrap "$domain" "$plist"
+      ;;
     status)
-      if launchctl print "${domain}/${MENUBAR_LABEL}" >/dev/null 2>&1; then
+      if launchctl print "$target" >/dev/null 2>&1; then
         echo "Menu-bar icon: on"
       else
         echo "Menu-bar icon: off ($(basename "$0") menubar on)"
@@ -2152,7 +2162,7 @@ show_status_summary() {
     echo "  Dashboard: disabled (enable via: $(basename "$0") reconfigure)"
   fi
   if is_macos; then
-    if menubar_is_on; then echo "  Menu-bar icon: on"; else echo "  Menu-bar icon: off ($(basename "$0") menubar on)"; fi
+    if menubar_is_running; then echo "  Menu-bar icon: on"; else echo "  Menu-bar icon: off ($(basename "$0") menubar on)"; fi
   fi
 }
 
@@ -2229,6 +2239,8 @@ Interface (macOS):
   configure / subscribe ask what controls the VPN: 1) menubar icon, 2) web panel, 3) both.
   Change it later by "${cmd} configure --advanced"; the icon
   alone: "${cmd} menubar on|off". Switching the web panel restarts the VPN for a few seconds.
+  stop also closes the menu-bar icon; start/restart brings it back if configured.
+  disable also stops the VPN and closes the icon; use enable then start to resume.
 
 Web dashboard:
   metacubexd (server list, ping, manual pick) is off by default and only turns on if you

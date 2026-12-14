@@ -42,7 +42,7 @@ os_engine_installed() {
 os_engine_cleanup() {
   local label="com.makrelbka.vpnc.$1" old="com.makrelbka.vpnc.subscription-refresh"
   run_root launchctl bootout "system/${label}" 2>/dev/null || true
-  _launchd_wait_unloaded "$label" || true
+  _launchd_wait_unloaded "system/${label}" || true
   run_root rm -f "/Library/LaunchDaemons/${label}.plist" "/var/log/$1.log"
   if [[ "$1" == "sing-box" ]]; then
     run_root launchctl bootout "system/${old}" 2>/dev/null || true
@@ -195,12 +195,24 @@ _launchd_loaded() {
 # down first), and a `bootstrap` issued in that window fails with "Input/output error"
 # (5), leaving the service unloaded. So: wait for the unload, then retry the bootstrap.
 _launchd_wait_unloaded() {
-  local label="${1:-$LAUNCHD_LABEL}" i
-  for i in $(seq 1 30); do
-    _launchd_loaded "$label" || return 0
+  local target="$1" i
+  for ((i = 0; i < 30; i++)); do
+    launchctl print "$target" >/dev/null 2>&1 || return 0
     sleep 0.5
   done
   return 1
+}
+
+# Boot out the job rather than just killing its process: KeepAlive would respawn it.
+_launchd_bootout() {
+  local target="$1"
+  shift
+  if ! "$@" launchctl bootout "$target" 2>/dev/null; then
+    launchctl print "$target" >/dev/null 2>&1 || return 0
+    warn "Could not unload ${target}"
+    return 1
+  fi
+  _launchd_wait_unloaded "$target" || { warn "${target} is still loaded"; return 1; }
 }
 
 _launchd_bootstrap() {
@@ -231,9 +243,49 @@ os_service_enable() {
   run_root launchctl enable "system/${GUARD_LABEL}" 2>/dev/null || true
 }
 
+macos_login_uid() {
+  local uid="$EUID"
+  if [[ "$uid" == 0 ]]; then
+    uid="${SUDO_UID:-0}"
+    # The menu bar's administrator prompt runs the manager as root without sudo.
+    if [[ "$uid" == 0 ]]; then uid="$(stat -f %u /dev/console)" || return 1; fi
+  fi
+  [[ "$uid" =~ ^[1-9][0-9]*$ ]] || return 1
+  echo "$uid"
+}
+
+_menubar_for_login_user() {
+  local action="$1" uid
+  if [[ "$EUID" -ne 0 ]]; then
+    ( cmd_menubar "$action" )
+  else
+    uid="$(macos_login_uid)" || return 0
+    sudo -Hu "#$uid" -- "$SELF" menubar "$action"
+  fi
+}
+
+menubar_is_running() {
+  local uid
+  uid="$(macos_login_uid)" || return 1
+  launchctl print "gui/${uid}/${MENUBAR_LABEL}" >/dev/null 2>&1
+}
+
+os_menubar_restart_loaded() {
+  local uid target
+  uid="$(macos_login_uid)" || return 0
+  target="gui/${uid}/${MENUBAR_LABEL}"
+  # Don't bootstrap a new job on reinstall: it may have been explicitly stopped.
+  if launchctl print "$target" >/dev/null 2>&1; then
+    launchctl kickstart -k "$target" || warn "Could not restart the menu-bar icon (run: vpnc menubar on)"
+  fi
+}
+
 os_service_disable() {
-  run_root launchctl disable "system/${LAUNCHD_LABEL}"
-  run_root launchctl disable "system/${GUARD_LABEL}" 2>/dev/null || true
+  local rc=0
+  run_root launchctl disable "system/${LAUNCHD_LABEL}" || rc=1
+  run_root launchctl disable "system/${GUARD_LABEL}" || rc=1
+  os_service_stop || rc=1
+  return "$rc"
 }
 
 os_service_start() {
@@ -243,20 +295,24 @@ os_service_start() {
     _launchd_bootstrap "$SERVICE_FILE" "$LAUNCHD_LABEL"
   fi
   guard_service_start
+  _menubar_for_login_user resume || warn "Could not restore the menu-bar icon (run: vpnc menubar on)"
 }
 
-# On macOS "stop" unloads the daemon (KeepAlive would otherwise restart it).
 os_service_stop() {
-  guard_service_stop
-  run_root launchctl bootout "system/${LAUNCHD_LABEL}"
+  local rc=0
+  _launchd_bootout "system/${GUARD_LABEL}" run_root || rc=1
+  _launchd_bootout "system/${LAUNCHD_LABEL}" run_root || rc=1
+  _menubar_for_login_user suspend || rc=1
+  return "$rc"
 }
 
 os_service_restart() {
   run_root launchctl bootout "system/${LAUNCHD_LABEL}" 2>/dev/null || true
-  _launchd_wait_unloaded "$LAUNCHD_LABEL" || warn "Service is slow to stop, trying to start it anyway"
+  _launchd_wait_unloaded "system/${LAUNCHD_LABEL}" || warn "Service is slow to stop, trying to start it anyway"
   _launchd_bootstrap "$SERVICE_FILE" "$LAUNCHD_LABEL"
   guard_service_stop   # reload the plist: it may have changed since the guard was loaded
   guard_service_start
+  _menubar_for_login_user resume || warn "Could not restore the menu-bar icon (run: vpnc menubar on)"
 }
 
 os_service_is_active() {

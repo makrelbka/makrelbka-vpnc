@@ -198,21 +198,6 @@ install_sudoers() {
   rm -f "$tmp"
 }
 
-# macOS: a reinstall restarts the icon on the new binary, but only if it was running; whether the
-# icon exists at all (menubar / web / both) is chosen in `vpnc configure`, and a removed icon stays off.
-enable_menubar() {
-  [[ "$(uname -s)" == "Darwin" && -x "$LIB_INSTALL_DIR/VpncBar" ]] || return 0
-  local user="${SUDO_USER:-$(id -un)}" home
-  [[ "$user" != "root" ]] || return 0
-  home="$(eval echo "~${user}")"
-  [[ -f "${home}/Library/LaunchAgents/com.makrelbka.vpnc.menubar.plist" ]] || return 0
-  if [[ "$(id -u)" -eq 0 ]]; then
-    sudo -u "$user" "$MANAGER_PATH" menubar on || log "Could not restart the menu-bar icon (run: vpnc menubar on)"
-  else
-    "$MANAGER_PATH" menubar on || log "Could not restart the menu-bar icon (run: vpnc menubar on)"
-  fi
-}
-
 bootstrap() {
   local no_configure="0"
   if [[ "${1:-}" == "--no-configure" ]]; then
@@ -237,7 +222,9 @@ bootstrap() {
   fi
   install_manager
   install_sudoers
-  enable_menubar
+  if [[ "$VPNC_OS" == "macos" && -x "$LIB_INSTALL_DIR/VpncBar" ]]; then
+    os_menubar_restart_loaded
+  fi
 
   log "Bootstrap completed"
   echo
